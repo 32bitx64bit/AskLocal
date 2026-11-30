@@ -12,7 +12,25 @@ export function user(handle, { name = handle, legacyOnly = false } = {}) {
     : { __typename: "User", rest_id: restId, core: { screen_name: handle, name, created_at: "Mon Jan 01 00:00:00 +0000 2018" }, legacy: { followers_count: 10 } };
 }
 
-export function tweet({ statusId = id(), author, text = "", replyTo = null, conversationId = null, media = [], quoted = null, reposted = null, likes = 0 }) {
+export function tweet({
+  statusId = id(),
+  author,
+  text = "",
+  replyTo = null,
+  conversationId = null,
+  media = [],
+  quoted = null,
+  reposted = null,
+  likes = 0,
+  noteText = "",
+  isExpandable = false,
+  truncated = false,
+  birdwatchPivot = null,
+  article = null,
+  card = null,
+  urls = [],
+  quotedPermalink = null
+}) {
   return {
     __typename: "Tweet",
     rest_id: statusId,
@@ -25,11 +43,22 @@ export function tweet({ statusId = id(), author, text = "", replyTo = null, conv
       in_reply_to_status_id_str: replyTo?.statusId ?? undefined,
       in_reply_to_screen_name: replyTo?.handle ?? undefined,
       favorite_count: likes,
-      entities: { urls: [], media },
+      truncated: truncated || undefined,
+      entities: { urls, media },
       extended_entities: media.length ? { media } : undefined,
       quoted_status_id_str: quoted ? quoted.rest_id : undefined,
+      quoted_status_permalink: quotedPermalink || undefined,
       retweeted_status_result: reposted ? { result: reposted } : undefined
     },
+    note_tweet: (noteText || isExpandable)
+      ? {
+        is_expandable: isExpandable || undefined,
+        note_tweet_results: noteText ? { result: { text: noteText, entity_set: { urls: [] } } } : undefined
+      }
+      : undefined,
+    birdwatch_pivot: birdwatchPivot || undefined,
+    article: article ? { article_results: { result: article } } : undefined,
+    card: card ? { legacy: { binding_values: card } } : undefined,
     quoted_status_result: quoted ? { result: quoted } : undefined
   };
 }

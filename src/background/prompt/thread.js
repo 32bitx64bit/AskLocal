@@ -3,6 +3,7 @@ import {
 } from "../../lib/text.js";
 import {
   clampNumber,
+  formatCompactNumber,
   uniqueBy
 } from "../../lib/utils.js";
 
@@ -42,30 +43,35 @@ const byValue = (left, right) => scoreOf(right) - scoreOf(left) || orderOf(left)
 export function buildConversation({ selected = null, quoted = null, thread = null, extraPosts = [] } = {}) {
   const apiBacked = Boolean(thread);
   const selectedKey = keyOf(selected);
-  const quotedKey = keyOf(quoted);
 
-  const pool = uniqueBy([
+  const rawPool = [
     selected,
     thread?.conversationRoot,
     ...(thread?.parents ?? []),
     ...(thread?.posts ?? []),
     ...extraPosts
-  ].filter(Boolean), keyOf);
+  ].filter(Boolean);
 
   // A quoted post belongs to the post that quotes it, not to the reply tree.
   const quotedBy = new Map();
   if (quoted && selectedKey) quotedBy.set(selectedKey, quoted);
-  for (const tweet of pool) {
-    if (tweet.sourceRole === "quoted_post" && tweet.quotedByStatusId && !quotedBy.has(tweet.quotedByStatusId)) {
+  for (const tweet of rawPool) {
+    const isQuoteRecord = tweet.sourceRole === "quoted_post" || tweet.threadRole === "quoted_post";
+    if (isQuoteRecord && tweet.quotedByStatusId && !quotedBy.has(tweet.quotedByStatusId)) {
       quotedBy.set(tweet.quotedByStatusId, tweet);
     }
   }
+
+  // Only skip a tweet from the reply tree if it is ONLY present as a quote.
+  const pool = uniqueBy([
+    selected,
+    ...rawPool.filter((tweet) => tweet !== selected && tweet.sourceRole !== "quoted_post" && tweet.threadRole !== "quoted_post")
+  ].filter(Boolean), keyOf);
 
   const nodes = new Map();
   for (const tweet of pool) {
     const key = keyOf(tweet);
     if (!key) continue;
-    if (key !== selectedKey && (tweet.sourceRole === "quoted_post" || key === quotedKey)) continue;
     nodes.set(key, { key, tweet, parent: null, children: [], inferred: false });
   }
 
@@ -108,7 +114,15 @@ export function buildConversation({ selected = null, quoted = null, thread = nul
     }
   }
 
-  const primaryTop = selectedNode ? topOf(selectedNode) : null;
+  let primaryTop = selectedNode ? topOf(selectedNode) : null;
+  // If intermediate ancestors between conversationRoot and selected were not loaded,
+  // anchor primaryTop under the loaded rootStatusId node so the root and its replies stay in the tree.
+  const rootNode = apiBacked && thread?.rootStatusId ? nodes.get(thread.rootStatusId) ?? null : null;
+  if (primaryTop && rootNode && rootNode !== primaryTop) {
+    if (link(primaryTop, rootNode, true)) {
+      primaryTop = topOf(selectedNode);
+    }
+  }
   // Replies whose parent post could not be loaded still belong to this thread.
   if (primaryTop && apiBacked) {
     for (const node of nodes.values()) {
@@ -160,6 +174,30 @@ function descendantsOf(node) {
   return out;
 }
 
+function sortCandidatesWithSelfThread(candidates, anchorNode) {
+  const author = handleOf(anchorNode?.tweet).toLowerCase();
+  if (!author || !anchorNode) return [...candidates].sort(byValue);
+  const candidateSet = new Set(candidates);
+  const selfChain = new Set();
+  const queue = [anchorNode];
+  while (queue.length) {
+    const parent = queue.shift();
+    for (const child of parent.children) {
+      if (!candidateSet.has(child) || selfChain.has(child)) continue;
+      if (handleOf(child.tweet).toLowerCase() !== author) continue;
+      selfChain.add(child);
+      queue.push(child);
+    }
+  }
+  return [...candidates].sort((left, right) => {
+    const leftSelf = selfChain.has(left) ? 1 : 0;
+    const rightSelf = selfChain.has(right) ? 1 : 0;
+    if (rightSelf !== leftSelf) return rightSelf - leftSelf;
+    if (leftSelf && rightSelf) return orderOf(left) - orderOf(right);
+    return byValue(left, right);
+  });
+}
+
 /** Which posts make it into the prompt under the current budget level. */
 export function pickVisibleNodes(conversation, caps = {}) {
   const { selected, primaryTop, path } = conversation;
@@ -190,16 +228,15 @@ export function pickVisibleNodes(conversation, caps = {}) {
   keptAncestors.forEach((node) => keep.add(node));
   keep.add(selected);
 
-  // Replies under the selected post, most valuable first, each with the replies that
-  // connect it to the selected post.
+  // Replies under the selected post, prioritizing author self-replies/corrections, then most valuable.
   const under = descendantsOf(selected);
-  addWithin([...under].sort(byValue), Math.max(0, Number(caps.topLiked ?? 12) + Number(caps.ranked ?? 0)));
+  addWithin(sortCandidatesWithSelfThread(under, selected), Math.max(0, Number(caps.topLiked ?? 12) + Number(caps.ranked ?? 0)));
 
-  // The rest of the thread (siblings, replies to the root): a sample.
+  // The rest of the thread (siblings, replies to the root): prioritize root author's self-thread, then top-ranked.
   if (primaryTop) {
     const underSet = new Set(under);
     const elsewhere = descendantsOf(primaryTop).filter((node) => !underSet.has(node) && !conversation.onPath.has(node));
-    addWithin(elsewhere.sort(byValue), Math.max(0, Number(caps.rootReplies ?? 8)));
+    addWithin(sortCandidatesWithSelfThread(elsewhere, primaryTop), Math.max(0, Number(caps.rootReplies ?? 8)));
   }
 
   // Counted last: connecting a sibling can pull a dropped ancestor back in.
@@ -230,7 +267,10 @@ function formatFlags(tweet, { skipMedia, aliasOf }) {
       else if (type === "image") flags.push("[image]");
     }
   }
-  if (tweet.card?.url) flags.push(`[link card: ${[tweet.card.title, tweet.card.url].filter(Boolean).join(" ")}]`.slice(0, 220));
+  if (tweet.card?.url) {
+    const desc = tweet.card.description ? `— ${normalizePlainText(tweet.card.description).slice(0, 100)}` : "";
+    flags.push(`[link card: ${[tweet.card.title, desc, tweet.card.url].filter(Boolean).join(" ")}]`.slice(0, 280));
+  }
   if (tweet.textTruncated) {
     const id = aliasOf?.(tweet);
     flags.push(id ? `[truncated: get ${id} for full text]` : "[truncated]");
@@ -272,13 +312,42 @@ export function renderConversation(conversation, options = {}) {
     const indent = "  ".repeat(depth);
     const id = aliasOf(tweet);
     const head = [id ? `[${id}]` : "", ...marks, whoIs(tweet)].filter(Boolean).join(" ");
-    const meta = [relation, shortTime(tweet.postedAt), tweet.engagement].filter(Boolean).join("; ");
+    const repostAttr = tweet.repostedBy
+      ? `reposted by @${String(tweet.repostedBy).replace(/^@/, "")}`
+      : String(tweet.socialContext || "").trim();
+    const meta = [repostAttr, relation, shortTime(tweet.postedAt), tweet.engagement].filter(Boolean).join("; ");
     const maxChars = clampNumber(primary ? caps.currentChars : caps.tweetChars, 100, 4000, primary ? 1500 : 600);
     const text = normalizePlainText(tweet.text || "").slice(0, maxChars);
     const hasMedia = Array.isArray(tweet.media) && tweet.media.length > 0;
-    const body = text || (hasMedia && extras ? "(no text: the post is only its attached media, shown below)" : "[no readable text]");
+    const body = text
+      || (hasMedia && extras ? "(no text: the post is only its attached media, shown below)"
+        : tweet.article ? "(X Article attached below)"
+        : tweet.poll ? "(poll attached below)"
+        : "[no readable text]");
     const flags = formatFlags(tweet, { skipMedia: Boolean(extras), aliasOf });
     sink.push(`${indent}${head}${meta ? ` (${meta})` : ""}: ${indentBlock(body, `${indent}  `).trimStart()}${flags.length ? ` ${flags.join(" ")}` : ""}`);
+    if (tweet.communityNote?.text || tweet.communityNote?.title) {
+      const noteParts = [tweet.communityNote.title, tweet.communityNote.text].filter(Boolean).join(" — ");
+      const links = tweet.communityNote.links?.length ? ` (${tweet.communityNote.links.slice(0, 2).join(", ")})` : "";
+      sink.push(`${indent}  ↳ Community Note: ${normalizePlainText(noteParts).slice(0, 600)}${links}`);
+    }
+    if (tweet.article) {
+      const articleCap = clampNumber(primary ? caps.currentChars : caps.tweetChars, 120, 2000, primary ? 1200 : 450);
+      const title = tweet.article.title ? `"${normalizePlainText(tweet.article.title)}"` : "";
+      const articleBody = normalizePlainText(tweet.article.text || tweet.article.previewText || "").slice(0, articleCap);
+      const summary = [title, articleBody].filter(Boolean).join(" — ");
+      if (summary) sink.push(`${indent}  ↳ X Article: ${summary}`);
+    }
+    if (tweet.poll?.choices?.length) {
+      const total = tweet.poll.choices.reduce((sum, choice) => sum + Number(choice.count || 0), 0);
+      const status = tweet.poll.final ? "final" : "open";
+      const choicesText = tweet.poll.choices.map((choice) => {
+        const count = Number(choice.count || 0);
+        const pct = total > 0 ? `${Math.round((count / total) * 100)}%` : "0%";
+        return `${choice.label} (${pct}, ${formatCompactNumber(count)} votes)`;
+      }).join(", ");
+      sink.push(`${indent}  ↳ Poll (${status}): ${choicesText}`);
+    }
     if (extras) {
       for (const block of extras(tweet, { primary }) ?? []) {
         if (block) sink.push(indentBlock(block, `${indent}  `));
@@ -302,6 +371,9 @@ export function renderConversation(conversation, options = {}) {
     if (relation && tweet.replyToStatusId && (!node.parent || node.inferred)) relation += ", that post was not loaded";
     const omitted = omittedBefore.get(node);
     if (omitted) lines.push(`${"  ".repeat(depth)}… ${omitted} more post${omitted === 1 ? "" : "s"} in the reply chain not shown`);
+    else if (node.inferred && node.parent && tweet.replyToStatusId && tweet.replyToStatusId !== node.parent.key) {
+      lines.push(`${"  ".repeat(depth)}… earlier post(s) in the reply chain were not loaded`);
+    }
     renderPost(lines, tweet, depth, { marks, relation, primary: isPrimary(node) });
 
     const quoted = conversation.quotedBy.get(node.key);
@@ -312,7 +384,7 @@ export function renderConversation(conversation, options = {}) {
     for (const child of visibleChildren(node)) renderNode(child, depth + 1);
     if (node === selected || node === primaryTop) {
       const hidden = node.children.filter((child) => !keep.has(child) && !onPath.has(child)).length;
-      if (hidden > 0) lines.push(`${"  ".repeat(depth + 1)}(${hidden} more repl${hidden === 1 ? "y" : "ies"} to this post not shown)`);
+      if (hidden > 0) lines.push(`${"  ".repeat(depth + 1)}(${hidden} more loaded repl${hidden === 1 ? "y" : "ies"} not shown)`);
     }
   };
   renderNode(primaryTop, 0);
@@ -370,8 +442,9 @@ export function describeConversation(conversation, { aliasOf = () => "", keep = 
   } else {
     const levels = path.length - 1;
     const rootWord = conversation.pathIsComplete ? "the thread root" : "the earliest post available";
-    const hedge = path.some((node) => node.inferred) ? "appears to be " : "is ";
-    lines.push(`- The user selected ${label(selected)}, which ${hedge}a reply ${levels === 1 ? "directly under" : `${levels} levels below`} ${rootWord} ${label(path[0])}.`);
+    const hasGap = path.some((node) => node.inferred);
+    const hedge = hasGap ? "appears to be " : "is ";
+    lines.push(`- The user selected ${label(selected)}, which ${hedge}a reply ${levels === 1 ? "directly under" : `${levels} levels below`} ${rootWord} ${label(path[0])}${hasGap ? " (earlier post(s) in the reply chain were not loaded)" : ""}.`);
     lines.push(`- Reply chain, oldest first: ${path.map((node) => `${label(node)}${node === selected ? " (selected)" : ""}`).join(" → ")}`);
   }
 

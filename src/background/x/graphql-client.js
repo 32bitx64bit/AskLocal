@@ -117,6 +117,12 @@ export async function fetchXGraphQLFromSourceTab(context, request) {
     });
   }
 }
+function hasUsableGraphQLPayload(data) {
+  if (!data || typeof data !== "object") return false;
+  const payload = data.data;
+  if (!payload || typeof payload !== "object") return false;
+  return Object.keys(payload).length > 0;
+}
 export function parseXGraphQLFetchResult(result) {
   const text = String(result.text || "");
   let data = null;
@@ -125,8 +131,10 @@ export function parseXGraphQLFetchResult(result) {
   } catch {
     data = null;
   }
+  const hasErrors = Array.isArray(data?.errors) && data.errors.length > 0;
+  const ok = Boolean(result.ok) && !(hasErrors && !hasUsableGraphQLPayload(data));
   return {
-    ok: Boolean(result.ok),
+    ok,
     status: Number(result.status || 0),
     statusText: String(result.statusText || ""),
     text,
@@ -175,6 +183,8 @@ export async function resolveXBearerToken(scriptUrls) {
   }
   return "";
 }
+const X_CLIENT_WEB_BASE = "https://abs.twimg.com/responsive-web/client-web/";
+
 export async function resolveXGraphQLOperation(session, operationName) {
   for (const url of session.scriptUrls) {
     const cacheKey = `${url}:${operationName}`;
@@ -187,7 +197,60 @@ export async function resolveXGraphQLOperation(session, operationName) {
       return operation;
     }
   }
+
+  for (const chunkUrl of discoverCandidateXChunkUrls(session.scriptUrls, operationName)) {
+    const cacheKey = `${chunkUrl}:${operationName}`;
+    if (X_OPERATION_CACHE.has(cacheKey)) return X_OPERATION_CACHE.get(cacheKey);
+    try {
+      const text = await fetchXClientScript(chunkUrl);
+      const operation = extractXGraphQLOperation(text, operationName);
+      if (operation) {
+        X_OPERATION_CACHE.set(cacheKey, operation);
+        return operation;
+      }
+    } catch {
+      // Candidate chunk probe is best-effort.
+    }
+  }
+
   throw new Error(`Could not find X GraphQL operation metadata for ${operationName}.`);
+}
+function operationKeywords(operationName) {
+  const words = String(operationName || "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .split(/\s+/)
+    .map((word) => word.trim())
+    .filter((word) => word.length >= 3 && !/^(?:by|of|in|for|to|get|with)$/i.test(word));
+  const out = new Set(words.map((word) => word.toLowerCase()));
+  if (out.has("user") || out.has("screen")) out.add("profile");
+  return [...out];
+}
+function discoverCandidateXChunkUrls(scriptUrls, operationName) {
+  const mainUrl = (scriptUrls ?? []).find((url) => /\/main\.[^/]+\.js/i.test(url));
+  const mainText = mainUrl ? X_CLIENT_SCRIPT_CACHE.get(mainUrl) : "";
+  if (!mainText) return [];
+
+  const keywords = operationKeywords(operationName);
+  if (!keywords.length) return [];
+
+  const existing = new Set(scriptUrls ?? []);
+  const candidates = [];
+  const namePattern = /(?:^|[{,])(\d+):"([A-Za-z0-9_~.-]+)"/g;
+  for (const match of mainText.matchAll(namePattern)) {
+    const chunkId = match[1];
+    const chunkName = match[2];
+    const lowerName = chunkName.toLowerCase();
+    if (lowerName.includes("i18n") || /^[0-9a-f]+$/.test(lowerName)) continue;
+    if (!keywords.some((kw) => lowerName.includes(kw))) continue;
+
+    const hashMatch = mainText.match(new RegExp(`(?:^|[{,])${chunkId}:"([0-9a-f]{6,16})"`));
+    if (!hashMatch) continue;
+    const url = `${X_CLIENT_WEB_BASE}${chunkName}.${hashMatch[1]}a.js`;
+    if (existing.has(url) || candidates.includes(url)) continue;
+    candidates.push(url);
+    if (candidates.length >= 3) break;
+  }
+  return candidates;
 }
 export async function fetchXClientScript(url) {
   if (X_CLIENT_SCRIPT_CACHE.has(url)) return X_CLIENT_SCRIPT_CACHE.get(url);
@@ -200,13 +263,70 @@ export async function fetchXClientScript(url) {
   X_CLIENT_SCRIPT_CACHE.set(url, text);
   return text;
 }
+function findBalancedObjectEnd(text, openBraceIndex, maxSpan = 50000) {
+  if (openBraceIndex < 0 || text[openBraceIndex] !== "{") return -1;
+  const limit = Math.min(text.length, openBraceIndex + maxSpan);
+  let depth = 0;
+  let quote = "";
+  let escaped = false;
+  for (let index = openBraceIndex; index < limit; index += 1) {
+    const ch = text[index];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = "";
+      }
+      continue;
+    }
+    if (ch === "\"" || ch === "'" || ch === "`") {
+      quote = ch;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return index + 1;
+    }
+  }
+  return -1;
+}
 export function extractXGraphQLOperation(scriptText, operationName) {
   const marker = `operationName:"${operationName}"`;
   const markerIndex = scriptText.indexOf(marker);
   if (markerIndex < 0) return null;
 
-  const start = Math.max(0, scriptText.lastIndexOf("e.exports={", markerIndex));
-  const chunk = scriptText.slice(start, markerIndex + 10000);
+  const searchFrom = Math.max(0, markerIndex - 600);
+  const prefix = scriptText.slice(searchFrom, markerIndex);
+  let openBraceIndex = -1;
+  let end = -1;
+
+  const exportsMatches = [...prefix.matchAll(/[a-zA-Z_$][\w$]*\.exports\s*=\s*\{/g)];
+  for (let i = exportsMatches.length - 1; i >= 0; i -= 1) {
+    const match = exportsMatches[i];
+    const bracePos = searchFrom + match.index + match[0].length - 1;
+    const balancedEnd = findBalancedObjectEnd(scriptText, bracePos);
+    if (balancedEnd > markerIndex) {
+      openBraceIndex = bracePos;
+      end = balancedEnd;
+      break;
+    }
+  }
+
+  if (openBraceIndex < 0) {
+    const fallbackStart = Math.max(0, markerIndex - 400);
+    const queryIdx = scriptText.lastIndexOf("{queryId:", markerIndex);
+    if (queryIdx >= fallbackStart) {
+      openBraceIndex = queryIdx;
+      end = findBalancedObjectEnd(scriptText, openBraceIndex);
+    }
+  }
+
+  if (openBraceIndex < 0) return null;
+  if (end <= markerIndex) end = Math.min(scriptText.length, markerIndex + 1500);
+
+  const chunk = scriptText.slice(openBraceIndex, end);
   const queryId = chunk.match(/queryId:"([^"]+)"/)?.[1] || "";
   if (!queryId) return null;
 

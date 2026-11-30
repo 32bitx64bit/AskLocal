@@ -20,9 +20,14 @@ import {
   normalizePlayableTweetVideoUrl
 } from "../media/video.js";
 import {
+  isNoteTweetExpandable,
+  readArticle,
+  readCommunityNote,
   readMediaKeys,
   readMediaSource,
   readNoteTweet,
+  readPoll,
+  readQuotedPermalink,
   readQuotedTweet,
   readRepostedTweet,
   readTweetAuthor,
@@ -35,7 +40,7 @@ export function buildTweetDetailVariables(statusId, cursor = "") {
     focalTweetId: String(statusId),
     with_rux_injections: false,
     rankingMode: "Relevance",
-    includePromotedContent: true,
+    includePromotedContent: false,
     withCommunity: true,
     withQuickPromoteEligibilityTweetFields: true,
     withBirdwatchNotes: true,
@@ -48,22 +53,26 @@ export function collectTweetsFromTweetDetail(data, meta = {}) {
   const tweets = [];
   const entries = extractXTimelineEntries(data);
   entries.forEach((entry, entryIndex) => {
+    const entryId = String(entry?.entryId || "");
+    if (/^promoted/i.test(entryId)) return;
     const content = entry.content ?? {};
     const sourceRole = inferXEntrySourceRole(entry, meta.focalStatusId);
     const itemContents = [];
     if (content.itemContent) itemContents.push(content.itemContent);
     if (Array.isArray(content.items)) {
       content.items.forEach((item) => {
+        if (/^promoted/i.test(String(item?.entryId || ""))) return;
         if (item?.item?.itemContent) itemContents.push(item.item.itemContent);
       });
     }
 
     itemContents.forEach((itemContent, itemIndex) => {
+      if (itemContent?.promotedMetadata) return;
       collectXTweetResult(itemContent.tweet_results?.result, {
         ...meta,
         entryIndex,
         itemIndex,
-        entryId: entry.entryId || "",
+        entryId,
         sourceRole
       }, tweets);
     });
@@ -77,17 +86,36 @@ export function collectTweetsFromXObject(data, meta = {}) {
     if (!node || typeof node !== "object") return;
     if (seen.has(node)) return;
     seen.add(node);
+    if (node.promotedMetadata) return;
 
     const result = unwrapXTweetResult(node.tweet_results?.result || node);
     if (result?.legacy && (result.rest_id || result.legacy.id_str)) {
-      collectXTweetResult(result, {
+      const tweet = normalizeXTweetResult(result, {
         ...meta,
         entryId: path,
         entryIndex: tweets.length
-      }, tweets);
+      });
+      if (tweet) {
+        const owner = readRepostedTweet(result) ?? result;
+        const quotedRaw = readQuotedTweet(owner);
+        if (quotedRaw) {
+          const quoted = normalizeXTweetResult(quotedRaw, {
+            ...meta,
+            sourceRole: "quoted_post",
+            quotedByStatusId: tweet.statusId
+          });
+          if (quoted) {
+            tweet.quotedAuthorHandle = quoted.authorHandle || tweet.quotedAuthorHandle || "";
+            tweet.quotedText = String(quoted.text || "").slice(0, 280);
+          }
+        }
+        tweets.push(tweet);
+      }
+      return;
     }
 
     for (const [key, value] of Object.entries(node)) {
+      if (key === "quoted_status_result" || key === "retweeted_status_result") continue;
       if (value && typeof value === "object") walk(value, path ? `${path}.${key}` : key);
     }
   };
@@ -98,7 +126,8 @@ export function buildPostFromXSearchFallback(result, index = 0) {
   const url = normalizePotentialHttpUrl(result?.url || "");
   const statusId = extractStatusIdFromUrl(url);
   if (!statusId) return null;
-  const authorHandle = new URL(url).pathname.split("/").filter(Boolean)[0] || "";
+  const firstSegment = new URL(url).pathname.split("/").filter(Boolean)[0] || "";
+  const authorHandle = firstSegment.toLowerCase() === "i" ? "" : firstSegment;
   const text = normalizePlainText([result.title, result.snippet].filter(Boolean).join("\n")).slice(0, 900);
   return {
     contextId: `post:${statusId}`,
@@ -134,6 +163,15 @@ export function extractXBottomCursor(data) {
   }
   return "";
 }
+export function extractXTopCursor(data) {
+  const entries = extractXTimelineEntries(data);
+  for (const entry of entries) {
+    if (/cursor-top/i.test(entry?.entryId || "") || entry?.content?.cursorType === "Top") {
+      return String(entry?.content?.value || "");
+    }
+  }
+  return "";
+}
 export function inferXEntrySourceRole(entry, focalStatusId) {
   const entryId = String(entry?.entryId || "");
   if (entryId === `tweet-${focalStatusId}`) return "root_post";
@@ -147,7 +185,6 @@ export function collectXTweetResult(result, meta, output) {
   const tweetResult = unwrapXTweetResult(result);
   const tweet = normalizeXTweetResult(tweetResult, meta);
   if (!tweet) return;
-  output.push(tweet);
 
   // A repost's quote belongs to the reposted post, which normalizeXTweetResult returned.
   const owner = readRepostedTweet(tweetResult) ?? tweetResult;
@@ -156,6 +193,8 @@ export function collectXTweetResult(result, meta, output) {
     sourceRole: "quoted_post",
     quotedByStatusId: tweet.statusId
   });
+  if (quoted?.authorHandle) tweet.quotedAuthorHandle = quoted.authorHandle;
+  output.push(tweet);
   if (quoted) output.push(quoted);
 }
 export function unwrapXTweetResult(result) {
@@ -182,14 +221,29 @@ export function normalizeXTweetResult(result, meta = {}) {
   const statusId = readTweetId(result);
   if (!statusId) return null;
   const note = readNoteTweet(result);
-  if (!legacy.full_text && !legacy.conversation_id_str && !note) return null;
+  const article = readArticle(result);
+  const poll = readPoll(result);
+  const communityNote = readCommunityNote(result);
+  const quotedRaw = readQuotedTweet(result);
+  const quotedStatusId = String(legacy.quoted_status_id_str || readTweetId(quotedRaw) || "");
+  if (!legacy.full_text && !legacy.conversation_id_str && !note && !article && !poll && !quotedStatusId) return null;
 
   const user = extractXTweetUser(result);
   const rawLinks = extractXTweetLinks(result);
+  const quotePermalink = quotedStatusId ? readQuotedPermalink(result) : "";
+  const quoteExpanded = quotedStatusId ? String(legacy.quoted_status_permalink?.expanded || "").trim() : "";
   const noteText = note?.text || "";
-  const rawText = noteText || legacy.full_text || "";
+  let rawText = noteText || legacy.full_text || "";
+  if (quotePermalink) rawText = rawText.split(quotePermalink).join("");
+  if (quoteExpanded && quoteExpanded !== quotePermalink) rawText = rawText.split(quoteExpanded).join("");
   const { text: visibleText, replyingTo } = splitReplyPrefix(stripMediaShortUrls(rawText, legacy), legacy, !noteText);
   const text = expandXShortUrls(normalizePlainText(visibleText), rawLinks);
+  const filteredLinks = rawLinks.filter((link) => {
+    if (!quotedStatusId) return true;
+    if (quotePermalink && (link.url === quotePermalink || link.expandedUrl === quotePermalink)) return false;
+    if (quoteExpanded && (link.url === quoteExpanded || link.expandedUrl === quoteExpanded)) return false;
+    return true;
+  });
   const metrics = {
     replies: Number(legacy.reply_count || 0),
     reposts: Number(legacy.retweet_count || 0),
@@ -199,6 +253,7 @@ export function normalizeXTweetResult(result, meta = {}) {
     views: Number(result.views?.count || 0)
   };
   const contextId = `post:${statusId}`;
+  const quotedAuthorHandle = quotedRaw ? readTweetAuthor(quotedRaw).handle : "";
 
   return {
     contextId,
@@ -214,12 +269,16 @@ export function normalizeXTweetResult(result, meta = {}) {
     engagement: formatXEngagement(metrics),
     metrics,
     socialContext: "",
-    textTruncated: Boolean(legacy.truncated),
-    links: rawLinks.map((link) => ({
+    hasNoteTweet: Boolean(noteText),
+    textTruncated: Boolean(legacy.truncated || (!noteText && isNoteTweetExpandable(result))),
+    links: filteredLinks.map((link) => ({
       url: link.expandedUrl || link.url,
       displayUrl: link.displayUrl || link.expandedUrl || link.url
     })),
-    card: extractXTweetCard(result),
+    card: extractXTweetCard(result, rawLinks),
+    communityNote,
+    article,
+    poll,
     videoSubtitles: [],
     media: extractXTweetMedia(result, { contextId, statusId, authorHandle: user.handle }),
     sourceRole: meta.sourceRole || "",
@@ -229,7 +288,8 @@ export function normalizeXTweetResult(result, meta = {}) {
     replyToStatusId: String(legacy.in_reply_to_status_id_str || ""),
     replyToHandle: String(legacy.in_reply_to_screen_name || "").replace(/^@/, ""),
     replyingTo,
-    quotedStatusId: String(legacy.quoted_status_id_str || ""),
+    quotedStatusId,
+    quotedAuthorHandle,
     // Position in the TweetDetail response (page, entry, item), used to put the
     // ancestor chain back in order.
     entryOrder: Number(meta.pageIndex || 0) * 1000 + Number(meta.entryIndex || 0) + Number(meta.itemIndex || 0) / 100,
@@ -290,21 +350,30 @@ export function extractXTweetLinks(result) {
     };
   }).filter(Boolean), (link) => link.expandedUrl || link.url).slice(0, 8);
 }
-export function extractXTweetCard(result) {
+export function extractXTweetCard(result, rawLinks = []) {
   const values = result?.card?.legacy?.binding_values;
   if (!Array.isArray(values)) return null;
   const map = new Map(values.map((item) => [item?.key, item?.value]));
-  const cardUrl = normalizePotentialHttpUrl(
+  let cardUrl = normalizePotentialHttpUrl(
     map.get("card_url")?.string_value
     || map.get("website_url")?.string_value
     || ""
   );
   if (!cardUrl) return null;
+  try {
+    if (new URL(cardUrl).hostname === "t.co") {
+      const matched = rawLinks.find((link) => link.url === cardUrl && link.expandedUrl);
+      if (matched) cardUrl = matched.expandedUrl;
+    }
+  } catch {
+    // Keep cardUrl as-is.
+  }
   const title = map.get("title")?.string_value
     || map.get("site")?.string_value
     || map.get("domain")?.string_value
     || "";
-  return { url: cardUrl, title: String(title).slice(0, 240) };
+  const description = String(map.get("description")?.string_value || "").trim().slice(0, 300);
+  return { url: cardUrl, title: String(title).slice(0, 240), description };
 }
 export function extractXTweetMedia(result, meta) {
   const legacy = result?.legacy ?? {};

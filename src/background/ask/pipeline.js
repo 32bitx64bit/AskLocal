@@ -244,16 +244,13 @@ export async function clearMediaSession(payload) {
 export async function gatherFullContext(context, settings, progress) {
   const media = createAutomaticMediaRun(context, settings, progress);
   media.add();
-  const links = prepareAutomaticLinkContext(context, settings, progress);
-  const thread = (async () => {
-    await prepareXPostContext(context, settings, progress);
-    // The thread brings the root post, ancestors and the API's media URLs.
-    media.add();
-    await hydrateThreadAuthorProfiles(context, settings);
-  })();
-  // Media keeps running throughout; it is awaited last because the thread can still add
-  // to it (only aborts reject).
-  await Promise.all([thread, links]);
+  await prepareXPostContext(context, settings, progress);
+  // The thread brings the root post, ancestors, expanded links, and the API's media URLs.
+  media.add();
+  await Promise.all([
+    prepareAutomaticLinkContext(context, settings, progress),
+    hydrateThreadAuthorProfiles(context, settings)
+  ]);
   await media.done();
 }
 /** Configure lane limits for the current settings (cheap; called per ask and prefetch). */
@@ -319,13 +316,15 @@ export async function runAskPipeline(payload, sender, controller, progress, emit
   seedItemAliases(context, previous.aliases);
 
   const question = payload.question;
-  const currentSubject = String(
-    context.currentTweet?.statusId
-    || extractStatusIdFromUrl(context.currentTweet?.url)
-    || extractStatusIdFromUrl(context.sourcePage?.url)
-    || ""
-  );
-  const hasSubject = Boolean(context.currentTweet || currentSubject);
+  const hasSubject = Boolean(payload.tweet || context.currentTweet);
+  const currentSubject = hasSubject
+    ? String(
+      context.currentTweet?.statusId
+      || payload.tweet?.statusId
+      || extractStatusIdFromUrl(context.currentTweet?.url || payload.tweet?.url || context.sourcePage?.url)
+      || ""
+    )
+    : "";
   const promptOptions = { previousEvidence: previous.evidence };
 
   // Follow-ups about the same post reuse the context already in history (the
@@ -364,7 +363,8 @@ export async function runAskPipeline(payload, sender, controller, progress, emit
   }
 
   await progress("Preparing prompt...");
-  const promptBudget = Math.max(512, turnBudget - historyPlan.tokens);
+  const inlineImageTokens = (context.inlineImages?.length || 0) * 800;
+  const promptBudget = Math.max(512, turnBudget - historyPlan.tokens - inlineImageTokens);
   const turnPromptOptions = { ...promptOptions, includeFullContext, budgetTokens: promptBudget };
   const prompt = buildPrompt(question, context, settings, turnPromptOptions);
   context.historyMessages = historyPlan.messages;

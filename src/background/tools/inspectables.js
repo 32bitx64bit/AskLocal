@@ -166,6 +166,23 @@ function mediaTargetFromAliasRef(context, alias, requestedType) {
   return item;
 }
 
+function mediaTargetFromPostAliasRef(context, postAlias, requestedType) {
+  if (!postAlias.startsWith("p")) return null;
+  const postRef = context?.itemRefs?.[postAlias];
+  if (!postRef || typeof postRef.k !== "string" || !postRef.k.startsWith("p:")) return null;
+  const targetContextId = postRef.k.slice(2);
+  const targetStatusId = String(postRef.statusId || "");
+  for (const [alias, ref] of Object.entries(context?.itemRefs ?? {})) {
+    if (!alias.startsWith("m") || !ref) continue;
+    const matchesPost = (targetContextId && ref.contextId === targetContextId)
+      || (targetStatusId && ref.statusId === targetStatusId);
+    if (!matchesPost) continue;
+    const item = mediaTargetFromAliasRef(context, alias, requestedType);
+    if (item) return item;
+  }
+  return null;
+}
+
 /** Short media id (m1) for an analysis target, matched by media identity rather than a stored alias. */
 export function mediaAliasForTarget(context, target) {
   if (!target) return "";
@@ -237,9 +254,9 @@ export function buildInspectableItems(context) {
     if (item) links.push(aliasLinkItem(context, item));
   };
 
-  (context.xPostContext?.posts ?? []).forEach((tweet, index) => addPost(tweet, "x_post_context", index));
   addPost(context.currentTweet, "current_post");
   addPost(context.quotedTweet, "quoted_post");
+  (context.xPostContext?.posts ?? []).forEach((tweet, index) => addPost(tweet, "x_post_context", index));
   (context.visibleThread ?? []).forEach((tweet, index) => addPost(tweet, "visible_thread", index));
 
   (context.deepThreads ?? []).forEach((read, readIndex) => {
@@ -276,6 +293,14 @@ export function buildInspectablePostItem(tweet, source, index = 0) {
   const text = String(tweet.text || "").trim();
   if (!contextId && !url && !text) return null;
 
+  const mediaList = Array.isArray(tweet.media) ? tweet.media : [];
+  const hasImage = mediaList.some((item) => normalizeMediaType(item?.type || item?.mediaType || item?.kind) === "image");
+  const hasVideo = mediaList.some((item) => normalizeMediaType(item?.type || item?.mediaType || item?.kind) === "video");
+  const linkHosts = uniqueBy([
+    ...(Array.isArray(tweet.links) ? tweet.links.map((link) => getHostnameSafe(link?.url)) : []),
+    getHostnameSafe(tweet.card?.url)
+  ].filter(Boolean), (host) => host.toLowerCase()).slice(0, 3);
+
   return {
     id: contextId,
     type: "post",
@@ -289,6 +314,11 @@ export function buildInspectablePostItem(tweet, source, index = 0) {
     postedAt: tweet.postedAt || "",
     engagement: tweet.engagement || "",
     textTruncated: Boolean(tweet.textTruncated),
+    hasImage,
+    hasVideo,
+    linkHosts,
+    quotedAuthorHandle: String(tweet.quotedAuthorHandle || "").replace(/^@/, ""),
+    quotedStatusId: String(tweet.quotedStatusId || ""),
     text: text.slice(0, 900)
   };
 }
@@ -660,6 +690,8 @@ export function resolveInspectableMediaTarget(args, context, requestedType = "")
     if (onPost) return onPost;
     const fromEarlierTurn = mediaTargetFromAliasRef(context, requestedId, requestedType);
     if (fromEarlierTurn) return fromEarlierTurn;
+    const fromEarlierPost = mediaTargetFromPostAliasRef(context, requestedId, requestedType);
+    if (fromEarlierPost) return fromEarlierPost;
   }
 
   if (requestedUrl) {

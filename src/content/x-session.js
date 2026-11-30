@@ -98,6 +98,7 @@ export function scoreXClientScriptUrl(value) {
   const url = String(value || "");
   if (/\/main\.[^/]+\.js/i.test(url)) return 100;
   if (/\/vendor\.[^/]+\.js/i.test(url)) return 80;
+  if (/(?:search|profile|user|tweet)/i.test(url) && !/\/i18n\//i.test(url)) return 60;
   if (/\/i18n\//i.test(url)) return 10;
   return 40;
 }

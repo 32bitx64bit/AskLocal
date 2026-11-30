@@ -65,6 +65,12 @@ export async function collectSearchContext(payload = {}) {
     posts: collectSearchArticles().slice(0, maxPosts)
   };
 }
+const RESERVED_X_ROUTES = new Set([
+  "home", "explore", "notifications", "messages", "bookmarks", "settings",
+  "search", "compose", "i", "jobs", "lists", "communities", "premium",
+  "grok", "tos", "privacy", "login", "signup"
+]);
+
 export function collectSearchArticles() {
   const tweets = queryTweetArticles()
     .filter((article) => !shouldSkipArticle(article))
@@ -73,7 +79,7 @@ export function collectSearchArticles() {
       searchRole: "x_search_result",
       sequenceIndex: index
     }))
-    .filter((tweet) => tweet.text || tweet.videoSubtitles?.length);
+    .filter((tweet) => tweet.text || tweet.media?.length || tweet.videoSubtitles?.length);
 
   return uniqueBy(tweets, (tweet) => tweet.statusId || tweet.contextId);
 }
@@ -88,12 +94,25 @@ export function collectThreadArticles(rootStatusId) {
         threadRole: isRoot ? "root_post" : index === 0 ? "thread_context_or_parent" : "reply_or_comment"
       };
     })
-    .filter((tweet) => tweet.text || tweet.videoSubtitles?.length);
+    .filter((tweet) => tweet.text || tweet.media?.length || tweet.videoSubtitles?.length);
 
   return uniqueBy(tweets, (tweet) => tweet.statusId || tweet.contextId);
 }
 export function cacheVisibleProfile() {
-  if (!/^\/[^/?#]+\/?$/.test(location.pathname)) return;
+  const match = location.pathname.match(/^\/([^/?#]+)\/?$/);
+  if (!match) return;
+  const routeHandle = match[1];
+  if (RESERVED_X_ROUTES.has(routeHandle.toLowerCase())) return;
+  const userNameText = document.querySelector('[data-testid="UserName"]')?.innerText
+    ?? document.querySelector('[data-testid="UserName"]')?.textContent
+    ?? "";
+  const visibleHandle = userNameText
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.startsWith("@"))
+    ?.replace(/^@/, "") ?? "";
+  if (!visibleHandle || visibleHandle.toLowerCase() !== routeHandle.toLowerCase()) return;
+
   const now = Date.now();
   if (now - (state.lastProfileCacheAt ?? 0) < 4000) return;
   const profile = collectProfileContext(5);
@@ -106,14 +125,28 @@ export function cacheVisibleProfile() {
 }
 export function collectProfileContext(maxPosts) {
   const handle = location.pathname.split("/").filter(Boolean)[0] ?? "";
-  const articles = queryTweetArticles();
-  const recentPosts = articles
-    .map((article) => article.innerText.replace(/\n{3,}/g, "\n\n").trim())
-    .filter(Boolean)
+  if (!handle || RESERVED_X_ROUTES.has(handle.toLowerCase())) {
+    return { handle: "", displayName: "", bio: "", recentPosts: [] };
+  }
+  const cleanHandle = handle.toLowerCase();
+  const recentPosts = queryTweetArticles()
+    .filter((article) => !shouldSkipArticle(article))
+    .map((article) => extractTweet(article))
+    .filter((tweet) => (
+      Boolean(tweet?.text)
+      && tweet.authorHandle?.toLowerCase() === cleanHandle
+      && !/\breposted$/i.test(tweet.socialContext || "")
+    ))
+    .map((tweet) => tweet.text)
     .slice(0, maxPosts);
 
-  const displayName = document.querySelector('[data-testid="UserName"]')?.innerText.split("\n")[0] ?? "";
-  const bio = document.querySelector('[data-testid="UserDescription"]')?.innerText ?? "";
+  const userNameText = document.querySelector('[data-testid="UserName"]')?.innerText
+    ?? document.querySelector('[data-testid="UserName"]')?.textContent
+    ?? "";
+  const displayName = userNameText.split("\n").map((line) => line.trim()).find((line) => line && !line.startsWith("@")) ?? "";
+  const bio = (document.querySelector('[data-testid="UserDescription"]')?.innerText
+    ?? document.querySelector('[data-testid="UserDescription"]')?.textContent
+    ?? "").trim();
 
   return { handle, displayName, bio, recentPosts };
 }

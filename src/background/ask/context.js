@@ -239,7 +239,7 @@ export async function prepareAutomaticLinkContext(context, settings, progress) {
     throwIfAborted(context.abortSignal);
     try {
       const maxChars = 8000;
-      const page = await withLane("web", () => collectWebPageInBackground(candidate.url, maxChars), context.abortSignal);
+      const page = await withLane("web", () => collectWebPageInBackground(candidate.url, maxChars, context.abortSignal), context.abortSignal);
       const result = {
         ok: page.ok,
         tool: "automatic_link_read",
@@ -261,6 +261,7 @@ export async function prepareAutomaticLinkContext(context, settings, progress) {
   }));
 }
 export async function prepareXPostContext(context, settings, progress) {
+  if (!context.currentTweet && !context.quotedTweet && !context.visibleThread?.length) return;
   const statusId = context.currentTweet?.statusId || extractStatusIdFromUrl(context.currentTweet?.url) || extractStatusIdFromUrl(context.sourcePage?.url);
   if (!statusId) return;
   if (!settings.includeCurrentTweet && !settings.includeVisibleThread && !settings.includeQuotedTweet) return;
@@ -328,7 +329,7 @@ export async function hydrateThreadAuthorProfiles(context, settings) {
   for (const handle of scanHandles) {
     throwIfAborted(context.abortSignal);
     try {
-      const profile = await collectProfileInBackground(handle, settings.maxRecentProfilePosts);
+      const profile = await collectProfileInBackground(handle, settings.maxRecentProfilePosts, context);
       if (profile && !profile.error) {
         context.backgroundProfiles ??= {};
         context.backgroundProfiles[handle.toLowerCase()] = profile;
@@ -345,6 +346,33 @@ export function mergeXPostContextIntoAskContext(context, xContext, settings) {
 
   if (xContext.quoted && settings.includeQuotedTweet) {
     context.quotedTweet = mergeContextTweet(context.quotedTweet, xContext.quoted);
+  }
+
+  if (Array.isArray(xContext.posts)) {
+    const mergedFocalId = context.currentTweet?.statusId;
+    const mergedQuotedId = context.quotedTweet?.statusId;
+    xContext.posts = xContext.posts.map((post) => {
+      if (mergedFocalId && post?.statusId === mergedFocalId && post.sourceRole !== "quoted_post") {
+        return {
+          ...post,
+          ...context.currentTweet,
+          threadRole: post.threadRole,
+          visibleRole: post.visibleRole,
+          sourceRole: post.sourceRole
+        };
+      }
+      if (mergedQuotedId && post?.statusId === mergedQuotedId && post.sourceRole === "quoted_post") {
+        return {
+          ...post,
+          ...context.quotedTweet,
+          threadRole: post.threadRole,
+          visibleRole: post.visibleRole,
+          sourceRole: post.sourceRole,
+          quotedByStatusId: post.quotedByStatusId
+        };
+      }
+      return post;
+    });
   }
 
   if (settings.includeVisibleThread) {
@@ -374,20 +402,26 @@ export function mergeContextTweet(existing, fresh) {
   for (const key of Object.keys(fresh)) {
     if (hasValue(fresh[key])) merged[key] = fresh[key];
   }
-  return pruneEmptyValues({
+  const text = typeof fresh.text === "string" ? fresh.text : existing.text;
+  const textTruncated = fresh.hasNoteTweet
+    ? false
+    : Boolean(fresh.textTruncated || (existing.textTruncated && (!fresh.text || fresh.text.length <= (existing.text || "").length)));
+  const result = pruneEmptyValues({
     ...merged,
     authorHandle: pick("authorHandle"),
     displayName: pick("displayName"),
     url: fresh.authorHandle ? fresh.url : existing.url || fresh.url,
-    text: pick("text"),
+    text,
     links: fresh.links?.length ? fresh.links : existing.links,
     card: fresh.card || existing.card,
     media: fresh.media?.length ? fresh.media : existing.media,
     videoSubtitles: fresh.videoSubtitles?.length ? fresh.videoSubtitles : existing.videoSubtitles,
     engagement: pick("engagement"),
     postedAt: pick("postedAt"),
-    textTruncated: Boolean(existing.textTruncated && fresh.textTruncated)
-  });
+    textTruncated
+  }) ?? {};
+  if (typeof text === "string") result.text = text;
+  return result;
 }
 function hasValue(value) {
   if (value === null || value === undefined || value === "") return false;
@@ -528,7 +562,11 @@ export function normalizeContextTweet(tweet, prefix, index) {
       }))
     : [];
   const card = tweet.card && isAllowedHttpUrl(tweet.card.url)
-    ? { url: tweet.card.url, title: String(tweet.card.title || "").slice(0, 240) }
+    ? {
+      url: tweet.card.url,
+      title: String(tweet.card.title || "").slice(0, 240),
+      description: String(tweet.card.description || "").slice(0, 300)
+    }
     : null;
 
   return {
