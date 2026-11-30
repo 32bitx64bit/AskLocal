@@ -11,6 +11,7 @@ import {
 } from "../../lib/url.js";
 import {
   arrayBufferToBase64,
+  cloneJson,
   formatSeconds,
   runWithProgressHeartbeat
 } from "../../lib/utils.js";
@@ -19,6 +20,7 @@ import {
   buildImageDataCacheKey,
   buildMediaAnalysisCacheKey,
   findExistingMediaAnalysis,
+  mediaTargetsMatch,
   readCachedMediaAnalysis,
   rememberLimitedCache,
   writeCachedMediaAnalysis
@@ -59,7 +61,18 @@ export async function analyzeImageTool(args, context, settings) {
     };
   }
 
-  const existing = findExistingMediaAnalysis(context, target, "image");
+  const requestedFocus = String(args?.prompt || "").replace(/\s+/g, " ").trim();
+  const existing = requestedFocus
+    ? (() => {
+      const match = (context.mediaAnalyses ?? []).find((analysis) => {
+        return analysis?.ok
+          && analysis.type === "image"
+          && mediaTargetsMatch(analysis.target, target)
+          && String(analysis.focusPrompt || "").replace(/\s+/g, " ").trim() === requestedFocus;
+      });
+      return match ? { ...cloneJson(match), cached: true, reusedFromContext: true } : null;
+    })()
+    : findExistingMediaAnalysis(context, target, "image");
   if (existing) {
     // The full analysis is already in the prompt or an earlier tool result;
     // returning it again would only duplicate those tokens.
@@ -124,6 +137,7 @@ export async function analyzeImageTarget(target, args, context, settings) {
     type: "image",
     target: summarizeMediaTarget(target),
     model: `${providerSettings.provider}:${providerSettings.model}`,
+    focusPrompt: String(args?.prompt || "").trim(),
     analysis: analysisText
   };
   await writeCachedMediaAnalysis(cacheKey, result, context, target);
@@ -299,14 +313,35 @@ export function formatAnalysisImageLabel(image, index) {
   const label = image.label || (timestamp ? "sampled video frame" : "image");
   return `Image ${index + 1}${timestamp ? ` at ${timestamp}` : ""}: ${label}`;
 }
+function formatInlineImageRole(role) {
+  const key = String(role || "").trim().toLowerCase();
+  if (!key) return "";
+  if (key === "root_post" || key === "conversation_root") return "thread root";
+  if (key === "selected_post") return "selected post";
+  if (key === "parent_context") return "ancestor post";
+  if (key === "quoted_post") return "quoted post";
+  if (key === "top_liked_reply") return "top reply";
+  if (key === "x_ranked_reply") return "ranked reply";
+  if (key === "thread_comment") return "root comment";
+  return key.replace(/_/g, " ");
+}
 export function formatInlineImageLabel(image, index) {
-  const target = image.target ?? {};
+  const target = image?.target ?? {};
+  const handle = String(target.authorHandle || "").replace(/^@/, "").trim();
+  const roleLabel = formatInlineImageRole(target.role);
+  const altText = String(target.altText || "").replace(/\s+/g, " ").trim();
+  const location = roleLabel && handle
+    ? `on the ${roleLabel} by @${handle}`
+    : roleLabel
+      ? `on the ${roleLabel}`
+      : handle
+        ? `by @${handle}`
+        : "";
   const details = [
-    target.contextId ? `context ${target.contextId}` : "",
-    target.postUrl ? `post ${target.postUrl}` : "",
-    target.altText ? `alt text: ${target.altText}` : ""
+    location,
+    altText ? `alt text: "${altText}"` : ""
   ].filter(Boolean).join("; ");
-  return `Selected tweet image ${index + 1}${details ? ` (${details})` : ""}. Use this image as primary context when it is relevant to the user's question.`;
+  return `Image ${index + 1}${details ? ` (${details})` : ""}. Use this image as primary context when it is relevant to the user's question.`;
 }
 export function resolveMediaProviderSettings(settings, kind) {
   const selected = getMediaModel(settings, kind);

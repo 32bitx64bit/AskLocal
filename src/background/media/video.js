@@ -31,6 +31,7 @@ import {
 } from "../../lib/url.js";
 import {
   clampNumber,
+  cloneJson,
   formatSeconds,
   sleep,
   stableHash,
@@ -49,6 +50,7 @@ import {
   buildMediaAnalysisCacheKey,
   findExistingMediaAnalysis,
   mediaCacheFingerprint,
+  mediaTargetsMatch,
   readCachedMediaAnalysis,
   rememberLimitedCache,
   writeCachedMediaAnalysis
@@ -102,8 +104,21 @@ export async function analyzeVideoTool(args, context, settings) {
     };
   }
 
-  const existing = findExistingMediaAnalysis(context, target, "video");
-  if (existing) return compactReusedVideoToolResult(existing);
+  const requestedFocus = String(args?.prompt || "").replace(/\s+/g, " ").trim();
+  const existing = requestedFocus
+    ? (() => {
+      const match = (context.mediaAnalyses ?? []).find((analysis) => {
+        return analysis?.ok
+          && analysis.type === "video"
+          && mediaTargetsMatch(analysis.target, target)
+          && String(analysis.focusPrompt || "").replace(/\s+/g, " ").trim() === requestedFocus;
+      });
+      return match ? { ...cloneJson(match), cached: true, reusedFromContext: true } : null;
+    })()
+    : findExistingMediaAnalysis(context, target, "video");
+  if (existing) {
+    return compactReusedVideoToolResult(existing);
+  }
 
   return analyzeMediaShared(target, args, context, settings);
 }
@@ -463,6 +478,7 @@ export async function runPipelinedVideoAudioAnalysis({
         if (!audioRun.ok && audioRun.audioError) audioError = audioRun.audioError;
       }
       return finalizeVideoAnalysisResult({
+        args,
         target,
         context,
         providerSettings,
@@ -620,6 +636,7 @@ export async function runPipelinedVideoAudioAnalysis({
   }
 
   return finalizeVideoAnalysisResult({
+    args,
     target,
     context,
     providerSettings,
@@ -638,6 +655,7 @@ export async function runPipelinedVideoAudioAnalysis({
 }
 
 async function finalizeVideoAnalysisResult({
+  args,
   target,
   context,
   providerSettings,
@@ -664,6 +682,7 @@ async function finalizeVideoAnalysisResult({
     target: summarizeMediaTarget(target),
     model: `${providerSettings.provider}:${providerSettings.model}`,
     mergeModel: `${mergeProviderSettings.provider}:${mergeProviderSettings.model}`,
+    focusPrompt: String(args?.prompt || "").trim(),
     frameCount: frames.length,
     frameIntervalSeconds,
     chunkSeconds,
@@ -2115,6 +2134,15 @@ export function parseTimestampToSeconds(value) {
     const seconds = Number(raw);
     return Number.isFinite(seconds) ? seconds : null;
   }
+  const hmsMatch = raw.match(/^(\d+):([0-5]?\d):([0-5]?\d)(?:\.(\d+))?$/);
+  if (hmsMatch) {
+    const hours = Number(hmsMatch[1]);
+    const minutes = Number(hmsMatch[2]);
+    const seconds = Number(hmsMatch[3]);
+    const fraction = hmsMatch[4] ? Number(`0.${hmsMatch[4]}`) : 0;
+    if (!Number.isFinite(hours) || !Number.isFinite(minutes) || !Number.isFinite(seconds)) return null;
+    return hours * 3600 + minutes * 60 + seconds + fraction;
+  }
   const match = raw.match(/^(\d+):([0-5]?\d)(?:\.(\d+))?$/);
   if (!match) return null;
   const minutes = Number(match[1]);
@@ -2134,17 +2162,19 @@ export function formatFrameList(frames) {
 export function trimStitchedAnalysis(text, cap) {
   if (text.length <= cap) return text;
   const marker = "\n[trimmed for space]";
-  const sections = text.split(/\n(?==== Window \d+ of \d+ )/);
+  const windowSplitRe = /\n(?==== (?:Audio )?[Ww]indow \d+ of \d+ )/;
+  const sections = text.split(windowSplitRe);
   if (sections.length <= 1) return text.slice(0, Math.max(0, cap - marker.length)) + marker;
 
-  const header = sections[0];
-  const windows = sections.slice(1);
+  const firstIsWindow = /^=== (?:Audio )?[Ww]indow \d+ of \d+ /.test(sections[0].trimStart());
+  const header = firstIsWindow ? "" : sections[0];
+  const windows = firstIsWindow ? sections : sections.slice(1);
   const budget = Math.max(windows.length * 80, cap - header.length - windows.length * marker.length);
   const perWindow = Math.floor(budget / windows.length);
   const trimmed = windows.map((section) => (
     section.length <= perWindow ? section : section.slice(0, perWindow) + marker
   ));
-  return [header, ...trimmed].join("\n");
+  return header ? [header, ...trimmed].join("\n") : trimmed.join("\n");
 }
 
 export function formatCompactVideoMediaLine(target) {
@@ -2159,12 +2189,43 @@ export function formatCompactVideoMediaLine(target) {
 export function hasSolidSubtitleCoverage(target) {
   const groups = target?.videoSubtitles;
   if (!Array.isArray(groups) || !groups.length) return false;
-  const cues = groups
-    .flatMap((group) => group?.cues || [])
-    .filter((cue) => String(cue?.text || "").trim().length >= 2);
-  if (cues.length < 4) return false;
-  const totalChars = cues.reduce((sum, cue) => sum + String(cue.text || "").trim().length, 0);
-  return totalChars >= 80;
+  const timedCues = [];
+  for (const group of groups) {
+    if (!group || /visible video subtitle overlay/i.test(String(group.source || ""))) continue;
+    for (const cue of group.cues || []) {
+      const text = String(cue?.text || "").trim();
+      if (text.length < 2) continue;
+      const start = parseTimestampToSeconds(cue?.start);
+      const end = parseTimestampToSeconds(cue?.end);
+      if (start == null && end == null) continue;
+      timedCues.push({ text, start, end });
+    }
+  }
+  if (timedCues.length < 4) return false;
+  const totalChars = timedCues.reduce((sum, cue) => sum + cue.text.length, 0);
+  if (totalChars < 80) return false;
+
+  const durationMs = Number(target?.durationMs);
+  if (durationMs > 20_000) {
+    const durationSec = durationMs / 1000;
+    let minStart = Infinity;
+    let maxEnd = -Infinity;
+    for (const cue of timedCues) {
+      if (cue.start != null) {
+        minStart = Math.min(minStart, cue.start);
+        maxEnd = Math.max(maxEnd, cue.start);
+      }
+      if (cue.end != null) {
+        minStart = Math.min(minStart, cue.end);
+        maxEnd = Math.max(maxEnd, cue.end);
+      }
+    }
+    const span = Number.isFinite(minStart) && Number.isFinite(maxEnd) ? Math.max(0, maxEnd - minStart) : 0;
+    const reached = Number.isFinite(maxEnd) ? maxEnd : 0;
+    if (span < durationSec * 0.35 && reached < durationSec * 0.35) return false;
+  }
+
+  return true;
 }
 
 export function collectSubtitleChangeTimes(groups) {
