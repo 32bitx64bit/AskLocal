@@ -100,8 +100,14 @@ export function cleanSearchResultUrl(value) {
 export function isLikelySearchNoiseUrl(value) {
   try {
     const url = new URL(value);
-    const host = url.hostname.replace(/^www\./, "");
-    if (/^(bing|google|duckduckgo|yahoo)\./i.test(host)) return true;
+    const host = url.hostname.toLowerCase();
+    if (/^(?:www\.)?(?:bing\.com|google\.[a-z.]{2,6}|duckduckgo\.com|search\.brave\.com|startpage\.com|search\.yahoo\.com|r\.search\.yahoo\.com)$/i.test(host)) {
+      return true;
+    }
+    if (/^(?:accounts|policies|consent|myaccount|support|login)\.(?:google|yahoo|bing|duckduckgo|brave|startpage)\.[a-z.]+$/i.test(host)) {
+      return true;
+    }
+    if (/^html\.duckduckgo\.com$/i.test(host)) return true;
     if (/\/(?:search|images|videos|maps)(?:$|[/?#])/i.test(url.pathname) && /[?&](?:q|query|p)=/i.test(url.search)) return true;
     if (/\/(?:preferences|settings|account|login|signin|signup)(?:$|[/?#])/i.test(url.pathname)) return true;
     return false;

@@ -327,7 +327,7 @@ async function getSingleTarget(args, context, options = {}) {
       };
     }
 
-    const page = await collectWebPageInBackground(target.url, maxChars);
+    const page = await collectWebPageInBackground(target.url, maxChars, context.abortSignal);
     const result = {
       ok: page.ok,
       tool: "get",
@@ -350,6 +350,7 @@ export function findExistingThreadRead(context, target) {
   const statusId = String(target.statusId || extractStatusIdFromUrl(target.url) || "");
   const normalizedUrl = normalizeSourceUrl(target.url || "");
   return (context.deepThreads ?? []).find((read) => {
+    if (!read?.ok) return false;
     const readTarget = read?.target ?? {};
     return (statusId && (readTarget.statusId === statusId || extractStatusIdFromUrl(readTarget.url) === statusId))
       || (normalizedUrl && normalizeSourceUrl(readTarget.url || "") === normalizedUrl);
@@ -357,7 +358,9 @@ export function findExistingThreadRead(context, target) {
 }
 export function findExistingWebRead(context, url) {
   const normalizedUrl = normalizeSourceUrl(url || "");
-  return (context.webReads ?? []).find((read) => normalizeSourceUrl(read?.target?.url || read?.page?.url || "") === normalizedUrl) ?? null;
+  return (context.webReads ?? []).find((read) => (
+    Boolean(read?.ok) && normalizeSourceUrl(read?.target?.url || read?.page?.url || "") === normalizedUrl
+  )) ?? null;
 }
 export async function readThreadTool(args, context, settings = {}) {
   return getTool({
