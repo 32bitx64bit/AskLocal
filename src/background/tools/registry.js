@@ -35,7 +35,35 @@ import {
 
 export async function executeOpenAIToolCall(toolCall, context, settings, parsedArgs) {
   const name = toolCall.function.name;
-  const args = parsedArgs ?? parseToolArguments(toolCall.function.arguments);
+  let args;
+  if (parsedArgs === undefined) {
+    const detailed = parseToolArgumentsDetailed(toolCall.function?.arguments);
+    if (!detailed.ok) {
+      return {
+        ok: false,
+        tool: name,
+        error: "Tool arguments were not valid JSON. Provide a valid JSON object matching the tool schema."
+      };
+    }
+    args = detailed.args;
+  } else if (parsedArgs && typeof parsedArgs === "object" && typeof parsedArgs.ok === "boolean" && "args" in parsedArgs) {
+    if (!parsedArgs.ok) {
+      return {
+        ok: false,
+        tool: name,
+        error: "Tool arguments were not valid JSON. Provide a valid JSON object matching the tool schema."
+      };
+    }
+    args = parsedArgs.args ?? {};
+  } else if (parsedArgs && typeof parsedArgs === "object" && !Array.isArray(parsedArgs)) {
+    args = parsedArgs;
+  } else {
+    return {
+      ok: false,
+      tool: name,
+      error: "Tool arguments were not valid JSON. Provide a valid JSON object matching the tool schema."
+    };
+  }
   const cacheKey = buildToolResultCacheKey(name, args);
   if (cacheKey && context.toolResultCache?.has(cacheKey)) {
     // Resending the whole result would double its tokens; the first copy is already
@@ -98,6 +126,7 @@ export function normalizeToolCacheArgs(name, args = {}) {
     return {
       id: args.id || args.media_id || args.mediaId || args.context_id || args.contextId || "",
       url: normalizeSourceUrl(args.url || ""),
+      prompt: String(args.prompt || "").replace(/\s+/g, " ").trim(),
       maxFrames: args.max_frames || args.maxFrames || "",
       frameIntervalSeconds: args.frame_interval_seconds || args.frameIntervalSeconds || "",
       framesPerMinute: args.frames_per_minute || args.framesPerMinute || ""
@@ -106,19 +135,44 @@ export function normalizeToolCacheArgs(name, args = {}) {
   if (name === "x_search" || name === "web_search") {
     return {
       query: normalizeSearchQuery(args.query || ""),
+      sort: name === "x_search"
+        ? (String(args.sort || "top").trim().toLowerCase() === "latest" ? "latest" : "top")
+        : "",
       maxResults: args.max_results || args.maxResults || ""
     };
   }
   return args;
 }
-export function parseToolArguments(raw) {
-  if (!raw) return {};
-  if (typeof raw === "object") return raw;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return {};
+export function parseToolArgumentsDetailed(raw) {
+  if (raw === undefined || raw === null) {
+    return { ok: true, args: {}, error: "" };
   }
+  if (typeof raw === "object") {
+    if (Array.isArray(raw)) {
+      return { ok: false, args: {}, error: "Tool arguments must be a JSON object." };
+    }
+    return { ok: true, args: raw, error: "" };
+  }
+  const text = String(raw).trim();
+  if (!text) {
+    return { ok: true, args: {}, error: "" };
+  }
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, args: {}, error: "Tool arguments must be a JSON object." };
+    }
+    return { ok: true, args: parsed, error: "" };
+  } catch (error) {
+    return {
+      ok: false,
+      args: {},
+      error: error?.message || "Invalid JSON tool arguments."
+    };
+  }
+}
+export function parseToolArguments(raw) {
+  return parseToolArgumentsDetailed(raw).args;
 }
 export function formatToolPlanStatus(toolCalls) {
   const names = uniqueBy(toolCalls.map((toolCall) => toolCall.function.name), (name) => name)

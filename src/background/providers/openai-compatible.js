@@ -54,7 +54,7 @@ import {
   formatToolPlanStatus,
   formatToolResultStatus,
   formatToolStartStatus,
-  parseToolArguments
+  parseToolArgumentsDetailed
 } from "../tools/registry.js";
 import {
   evidencePriority,
@@ -78,6 +78,7 @@ export async function callOpenAICompatible(settings, prompt, context, progress) 
 
   const budget = context.requestBudget ?? resolveRequestBudget(settings);
   const tools = buildOpenAICompatibleTools(settings);
+  const allowedToolNames = new Set(tools.map((tool) => tool.function?.name).filter(Boolean));
   const toolsTokens = estimateTokens(JSON.stringify(tools));
   const history = Array.isArray(context.historyMessages) ? context.historyMessages : [];
   const messages = buildOpenAICompatibleMessages(prompt, context.inlineImages ?? [], history);
@@ -131,6 +132,13 @@ export async function callOpenAICompatible(settings, prompt, context, progress) 
       shortenToolMessages(0, { includeLatest: true });
       budgetForcedAnswer = true;
       await progress?.("Context window is full; answering from what was gathered...");
+      return true;
+    }
+    if (historyCount >= 4) {
+      const dropIndex = findDroppableHistoryTurnIndex(messages, historyCount);
+      messages.splice(dropIndex, 2);
+      historyCount -= 2;
+      await progress?.("Context window is full; dropping an older follow-up turn and retrying...");
       return true;
     }
     if (historyCount >= 2) {
@@ -260,6 +268,7 @@ export async function callOpenAICompatible(settings, prompt, context, progress) 
         // Models without tool support can still answer from the provided context.
         context.toolDiagnostics.toolsRejected = true;
         allowTools = false;
+        rewriteToolMessagesAsPlainText(messages);
         await progress?.("This model does not support tools; answering from the provided context...");
         continue;
       }
@@ -267,7 +276,7 @@ export async function callOpenAICompatible(settings, prompt, context, progress) 
       throw new Error(describeContextSizeError(data) || `Provider request failed: ${describeProviderError(response.status, data)}`);
     }
 
-    const toolCalls = allowTools ? normalizeOpenAIToolCalls(data) : [];
+    const toolCalls = allowTools ? normalizeOpenAIToolCalls(data, allowedToolNames) : [];
     recordToolResponseDiagnostics(context, data, toolCalls);
     // If provisional content was streamed to the panel but the turn turned out to be a
     // tool turn (including tool calls parsed out of plain content), retract it.
@@ -334,6 +343,66 @@ export async function callOpenAICompatible(settings, prompt, context, progress) 
 }
 function hasTemperature(settings) {
   return typeof settings.temperature === "number" && Number.isFinite(settings.temperature);
+}
+export function findDroppableHistoryTurnIndex(messages, historyCount) {
+  let anchorIndex = -1;
+  for (let index = 1; index + 1 < 1 + historyCount; index += 2) {
+    const userText = extractMessageTextForAnchorCheck(messages[index]);
+    if (/(?:^|\n)X post context:\n/.test(userText) || /(?:^|\n)Linked pages \(read automatically\):/.test(userText)) {
+      anchorIndex = index;
+    }
+  }
+  for (let index = 1; index + 1 < 1 + historyCount; index += 2) {
+    if (index !== anchorIndex) return index;
+  }
+  return 1;
+}
+function extractMessageTextForAnchorCheck(message) {
+  if (!message) return "";
+  if (typeof message.content === "string") return message.content;
+  if (Array.isArray(message.content)) {
+    return message.content
+      .filter((part) => part?.type === "text" && typeof part.text === "string")
+      .map((part) => part.text)
+      .join("\n");
+  }
+  return "";
+}
+export function rewriteToolMessagesAsPlainText(messages) {
+  const hasToolState = messages.some((msg) => msg?.role === "tool" || (msg?.role === "assistant" && Array.isArray(msg.tool_calls)));
+  if (!hasToolState) return messages;
+  const rewritten = [];
+  let pendingToolOutputs = [];
+  const flushToolOutputs = () => {
+    if (!pendingToolOutputs.length) return;
+    rewritten.push({
+      role: "user",
+      content: `Tool results gathered so far:\n${pendingToolOutputs.join("\n\n")}`
+    });
+    pendingToolOutputs = [];
+  };
+  for (const msg of messages) {
+    if (!msg) continue;
+    if (msg.role === "tool") {
+      const text = String(msg.content || "").trim();
+      if (text) pendingToolOutputs.push(text);
+      continue;
+    }
+    flushToolOutputs();
+    if (msg.role === "assistant" && Array.isArray(msg.tool_calls)) {
+      const existingText = typeof msg.content === "string" ? msg.content.trim() : "";
+      const names = msg.tool_calls.map((tc) => tc?.function?.name).filter(Boolean);
+      rewritten.push({
+        role: "assistant",
+        content: existingText || (names.length ? `Requested tools: ${names.join(", ")}.` : "Requested tool calls.")
+      });
+      continue;
+    }
+    rewritten.push(msg);
+  }
+  flushToolOutputs();
+  messages.splice(0, messages.length, ...rewritten);
+  return messages;
 }
 function setUserMessageText(message, text) {
   if (!message) return;
@@ -465,13 +534,57 @@ export async function* iterateStreamLines(body) {
     }
   }
 }
+const THINKING_PROGRESS_INTERVAL_MS = 4000;
+
 export async function readOpenAICompatibleStream(response, context, progress) {
   const toolCallsByIndex = [];
-  let content = "";
+  let outsideContent = "";
+  let thinkContent = "";
+  let pendingContent = "";
+  let inThink = false;
+  let sawThinkBlock = false;
   let finishReason = "";
   let streamedChars = 0;
   let sawToolCalls = false;
   let announcedTools = false;
+  let lastThinkingProgressAt = 0;
+
+  const emitThinkingProgress = async () => {
+    const now = Date.now();
+    if (!lastThinkingProgressAt || now - lastThinkingProgressAt >= THINKING_PROGRESS_INTERVAL_MS) {
+      lastThinkingProgressAt = now;
+      await progress?.("Model is thinking...");
+    }
+  };
+
+  const emitVisible = (text) => {
+    if (!text) return;
+    let visible = text;
+    if (sawThinkBlock && !outsideContent && streamedChars === 0) {
+      visible = visible.replace(/^\s+/, "");
+      if (!visible) return;
+    }
+    outsideContent += visible;
+    if (!sawToolCalls) {
+      streamedChars += visible.length;
+      context.emitAnswerDelta?.(visible);
+    }
+  };
+
+  const resolveToolCallSlot = (fragment) => {
+    if (Number.isFinite(fragment?.index)) return fragment.index;
+    const fragId = typeof fragment?.id === "string" ? fragment.id : "";
+    if (fragId) {
+      const existingIndex = toolCallsByIndex.findIndex((entry) => entry?.id === fragId);
+      if (existingIndex >= 0) return existingIndex;
+      const lastIndex = toolCallsByIndex.length - 1;
+      if (lastIndex >= 0 && toolCallsByIndex[lastIndex]?.id) {
+        return toolCallsByIndex.length;
+      }
+      return Math.max(0, lastIndex);
+    }
+    return Math.max(0, toolCallsByIndex.length - 1);
+  };
 
   for await (const line of iterateStreamLines(response.body)) {
     const trimmed = line.trim();
@@ -496,7 +609,7 @@ export async function readOpenAICompatibleStream(response, context, progress) {
     const delta = choice.delta ?? {};
     for (const fragment of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
       sawToolCalls = true;
-      const index = Number.isFinite(fragment?.index) ? fragment.index : 0;
+      const index = resolveToolCallSlot(fragment);
       toolCallsByIndex[index] ??= { id: "", type: "function", function: { name: "", arguments: "" } };
       if (fragment.id) toolCallsByIndex[index].id = fragment.id;
       if (fragment.function?.name) toolCallsByIndex[index].function.name += fragment.function.name;
@@ -509,17 +622,79 @@ export async function readOpenAICompatibleStream(response, context, progress) {
       await progress?.("Model is requesting tools...");
     }
 
+    const reasoningChunk = typeof delta.reasoning_content === "string"
+      ? delta.reasoning_content
+      : (typeof delta.reasoning === "string" ? delta.reasoning : "");
+    if (reasoningChunk && !sawToolCalls) {
+      await emitThinkingProgress();
+    }
+
     const chunk = typeof delta.content === "string" ? delta.content : "";
     if (chunk) {
-      content += chunk;
-      if (!sawToolCalls) {
-        streamedChars += chunk.length;
-        context.emitAnswerDelta?.(chunk);
+      pendingContent += chunk;
+      while (pendingContent) {
+        if (inThink) {
+          const closeMatch = pendingContent.match(/<\/think\s*>/i);
+          if (closeMatch) {
+            thinkContent += pendingContent.slice(0, closeMatch.index);
+            pendingContent = pendingContent.slice(closeMatch.index + closeMatch[0].length);
+            inThink = false;
+            await emitThinkingProgress();
+            continue;
+          }
+          const lt = pendingContent.lastIndexOf("<");
+          if (
+            lt >= 0
+            && pendingContent.length - lt <= 16
+            && /^<\/(?:t(?:h(?:i(?:n(?:k\s*)?)?)?)?)?$/i.test(pendingContent.slice(lt))
+          ) {
+            thinkContent += pendingContent.slice(0, lt);
+            pendingContent = pendingContent.slice(lt);
+          } else {
+            thinkContent += pendingContent;
+            pendingContent = "";
+          }
+          await emitThinkingProgress();
+          break;
+        }
+
+        const openMatch = pendingContent.match(/<think(?:\s[^>]*)?>/i);
+        if (openMatch) {
+          emitVisible(pendingContent.slice(0, openMatch.index));
+          pendingContent = pendingContent.slice(openMatch.index + openMatch[0].length);
+          inThink = true;
+          sawThinkBlock = true;
+          await emitThinkingProgress();
+          continue;
+        }
+
+        const lt = pendingContent.lastIndexOf("<");
+        if (
+          lt >= 0
+          && pendingContent.length - lt <= 64
+          && /^<(?:t(?:h(?:i(?:n(?:k(?:\s[^>]*)?)?)?)?)?)?$/i.test(pendingContent.slice(lt))
+        ) {
+          emitVisible(pendingContent.slice(0, lt));
+          pendingContent = pendingContent.slice(lt);
+          break;
+        }
+
+        emitVisible(pendingContent);
+        pendingContent = "";
+        break;
       }
     }
   }
 
-  const message = { content: content || null };
+  if (pendingContent) {
+    if (inThink) {
+      thinkContent += pendingContent;
+    } else {
+      emitVisible(pendingContent);
+    }
+    pendingContent = "";
+  }
+
   const toolCalls = toolCallsByIndex
     .filter(Boolean)
     .map((toolCall, index) => ({
@@ -528,6 +703,17 @@ export async function readOpenAICompatibleStream(response, context, progress) {
       function: toolCall.function
     }))
     .filter((toolCall) => toolCall.function.name);
+
+  let finalContent = outsideContent;
+  if (!finalContent.trim() && thinkContent.trim() && !toolCalls.length) {
+    finalContent = thinkContent.trim();
+    if (!sawToolCalls && streamedChars === 0) {
+      streamedChars += finalContent.length;
+      context.emitAnswerDelta?.(finalContent);
+    }
+  }
+
+  const message = { content: finalContent || null };
   if (toolCalls.length) message.tool_calls = toolCalls;
 
   return {
@@ -582,18 +768,19 @@ export async function executeToolCallsForTurn(toolCalls, context, settings, prog
   });
 
   if (getEntries.length) {
+    const firstParsed = parseToolArgumentsDetailed(getEntries[0].toolCall.function.arguments);
     await progress?.(
       getEntries.length > 1
         ? `Opening ${getEntries.length} sources in parallel...`
-        : formatToolStartStatus("get", parseToolArguments(getEntries[0].toolCall.function.arguments))
+        : formatToolStartStatus("get", firstParsed.args)
     );
     await Promise.all(getEntries.map(async (entry) => {
       throwIfAborted(context.abortSignal);
-      const args = parseToolArguments(entry.toolCall.function.arguments);
+      const parsed = parseToolArgumentsDetailed(entry.toolCall.function.arguments);
       if (getEntries.length > 1) {
-        await progress?.(formatToolStartStatus("get", args));
+        await progress?.(formatToolStartStatus("get", parsed.args));
       }
-      const result = await executeOpenAIToolCall(entry.toolCall, context, settings, args);
+      const result = await executeOpenAIToolCall(entry.toolCall, context, settings, parsed);
       await progress?.(formatToolResultStatus("get", result));
       results[entry.index] = { toolCall: entry.toolCall, result };
     }));
@@ -601,9 +788,9 @@ export async function executeToolCallsForTurn(toolCalls, context, settings, prog
 
   for (const entry of otherEntries) {
     throwIfAborted(context.abortSignal);
-    const args = parseToolArguments(entry.toolCall.function.arguments);
-    await progress?.(formatToolStartStatus(entry.toolCall.function.name, args));
-    const result = await executeOpenAIToolCall(entry.toolCall, context, settings, args);
+    const parsed = parseToolArgumentsDetailed(entry.toolCall.function.arguments);
+    await progress?.(formatToolStartStatus(entry.toolCall.function.name, parsed.args));
+    const result = await executeOpenAIToolCall(entry.toolCall, context, settings, parsed);
     await progress?.(formatToolResultStatus(entry.toolCall.function.name, result));
     results[entry.index] = { toolCall: entry.toolCall, result };
   }
@@ -624,18 +811,47 @@ export function recordToolResponseDiagnostics(context, data, toolCalls) {
     context.toolDiagnostics.calls.push(...toolCalls.map((toolCall) => toolCall.function.name));
   }
 }
+const DEFAULT_KNOWN_TOOL_NAMES = new Set([
+  "get",
+  "web_search",
+  "x_search",
+  "analyze_image",
+  "analyze_video",
+  "fetch",
+  "lookup",
+  "read_thread",
+  "search_context"
+]);
+
+function stripThinkBlocksWithFallback(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  if (!/<think(?:\s[^>]*)?>/i.test(text)) return text;
+  const withoutClosed = text.replace(/<think(?:\s[^>]*)?>[\s\S]*?<\/think\s*>/gi, "");
+  const withoutUnclosed = withoutClosed.replace(/<think(?:\s[^>]*)?>[\s\S]*$/i, "").trim();
+  if (withoutUnclosed) return withoutUnclosed;
+  return text.replace(/<\/?think(?:\s[^>]*)?>/gi, "").trim();
+}
+
+function stripThinkBlocksForToolParsing(raw) {
+  return String(raw || "")
+    .replace(/<think(?:\s[^>]*)?>[\s\S]*?<\/think\s*>/gi, "")
+    .replace(/<think(?:\s[^>]*)?>[\s\S]*$/i, "")
+    .trim();
+}
+
 export function extractOpenAICompatibleAnswer(data) {
   const message = data?.choices?.[0]?.message;
   const content = message?.content ?? data?.choices?.[0]?.text ?? data?.output_text;
-  const normalized = normalizeModelText(content);
+  const normalized = stripThinkBlocksWithFallback(normalizeModelText(content));
   if (normalized) return normalized;
 
-  const responseOutput = normalizeResponsesOutput(data?.output);
+  const responseOutput = stripThinkBlocksWithFallback(normalizeResponsesOutput(data?.output));
   if (responseOutput) return responseOutput;
 
   return "No answer returned.";
 }
-export function normalizeOpenAIToolCalls(data) {
+export function normalizeOpenAIToolCalls(data, allowedToolNames = null) {
   const message = data?.choices?.[0]?.message;
   const toolCalls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
 
@@ -652,28 +868,36 @@ export function normalizeOpenAIToolCalls(data) {
     }, 0)];
   }
 
-  const contentToolCalls = normalizeContentToolCalls(normalizeModelText(message?.content));
+  const contentToolCalls = normalizeContentToolCalls(normalizeModelText(message?.content), allowedToolNames);
   if (contentToolCalls.length > 0) return contentToolCalls;
 
   return [];
 }
-export function normalizeContentToolCalls(content) {
-  const text = String(content || "").trim();
+export function normalizeContentToolCalls(content, allowedToolNames = null) {
+  const text = stripThinkBlocksForToolParsing(content);
   if (!text) return [];
+
+  const allowedSet = allowedToolNames == null
+    ? DEFAULT_KNOWN_TOOL_NAMES
+    : (allowedToolNames instanceof Set ? allowedToolNames : new Set(allowedToolNames));
 
   const candidates = [];
   for (const match of text.matchAll(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi)) {
-    candidates.push(match[1]);
+    const inner = match[1].trim();
+    const fencedInner = inner.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    candidates.push(fencedInner ? fencedInner[1] : inner);
   }
-  for (const match of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
-    candidates.push(match[1]);
+  if (/^(?:```(?:json)?\s*[\s\S]*?\s*```\s*)+$/i.test(text)) {
+    for (const match of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+      candidates.push(match[1]);
+    }
   }
   if (/^\s*[\[{]/.test(text)) candidates.push(text);
 
   return candidates
     .flatMap(parseContentToolCallCandidate)
     .map((toolCall, index) => normalizeToolCall(toolCall, index))
-    .filter((toolCall) => toolCall.function.name);
+    .filter((toolCall) => toolCall.function.name && allowedSet.has(toolCall.function.name));
 }
 export function parseContentToolCallCandidate(candidate) {
   try {
@@ -818,7 +1042,6 @@ export async function callOpenAICompatibleAudioAnalysis(providerSettings, reques
       }
     ]
   };
-  if (audioParts.length) body.modalities = ["text", "audio"];
 
   const response = await fetchWithTransientRetry(endpoint, {
     method: "POST",

@@ -148,8 +148,9 @@ export function buildPrompt(question, context, settings = {}, options = {}) {
 }
 export function buildPromptAtLevel(question, context, caps = {}, settings = {}, options = {}) {
   const includeFullContext = options.includeFullContext !== false;
-  const preset = PROMPT_PRESETS[normalizePromptPreset(context.promptPreset)] ?? null;
-  const promptQuestion = String(question || "").trim() || preset?.fallbackQuestion || "Explain this post.";
+  const hasPostContext = Boolean(context.currentTweet || context.xPostContext?.ok || context.reusedConversationContext);
+  const preset = hasPostContext ? (PROMPT_PRESETS[normalizePromptPreset(context.promptPreset)] ?? null) : null;
+  const promptQuestion = String(question || "").trim() || preset?.fallbackQuestion || (hasPostContext ? "Explain this post." : "How can I help?");
   const sections = [];
 
   if (includeFullContext) {
@@ -296,11 +297,36 @@ export function buildMediaLinkLegend(context, shownMedia = new Set()) {
     .slice(0, 8);
   for (const item of links) {
     const host = getHostname(item.url) || item.url;
+    const conciseUrl = formatConciseLegendUrl(item.url) || host;
     const title = String(item.title || "").trim().slice(0, 100);
-    lines.push(`- ${item.id}: ${title && title !== host ? `"${title}" ` : ""}(${host})`);
+    lines.push(`- ${item.id}: ${title && title !== host && title !== conciseUrl ? `"${title}" ` : ""}(${conciseUrl})`);
   }
   if (!lines.length) return "";
   return ["Media and link ids (for tools only):", ...lines].join("\n");
+}
+
+function formatConciseLegendUrl(rawUrl, maxChars = 80) {
+  const raw = String(rawUrl || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.replace(/^www\./, "");
+    const params = new URLSearchParams(parsed.search);
+    for (const key of [...params.keys()]) {
+      if (
+        /^utm_/i.test(key)
+        || /^(?:fbclid|gclid|yclid|mc_cid|mc_eid|igshid|si|ref_src|ref_url|spm|_hsenc|_hsmi)$/i.test(key)
+      ) {
+        params.delete(key);
+      }
+    }
+    const pathname = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/$/, "");
+    const query = params.toString();
+    const formatted = `${host}${pathname}${query ? `?${query}` : ""}`;
+    return formatted.length > maxChars ? `${formatted.slice(0, maxChars - 1)}\u2026` : formatted;
+  } catch {
+    return raw.length > maxChars ? `${raw.slice(0, maxChars - 1)}\u2026` : raw;
+  }
 }
 
 function oneLine(value, maxChars) {
@@ -350,7 +376,12 @@ function renderLinkedPagesSection(context, caps) {
     }
     const title = String(read.page?.title || read.target?.title || "").trim();
     const text = String(read.page?.text || "").trim();
-    return `${alias ? `${alias}, ` : ""}${title ? `"${title}" ` : ""}(${getHostname(url) || url}):\n${capText(text, caps.webReadChars) || "[no readable text]"}`;
+    const meta = [
+      read.page?.siteName || getHostname(url) || url,
+      read.page?.publishedAt ? `published ${oneLine(read.page.publishedAt, 60)}` : "",
+      read.page?.author ? `by ${oneLine(read.page.author, 80)}` : ""
+    ].filter(Boolean).join("; ");
+    return `${alias ? `${alias}, ` : ""}${title ? `"${title}" ` : ""}(${meta}):\n${capText(text, caps.webReadChars) || "[no readable text]"}`;
   });
   return `Linked pages (read automatically):\n${blocks.join("\n\n")}`;
 }
@@ -418,61 +449,227 @@ export function buildScrubCitationMap(context) {
   return map;
 }
 
-/**
- * Remove internal id grammar (p3, [m1], (l4)) from user-facing text. Resolvable
- * ids become their citeAs string; anything else of that exact shape is dropped.
- */
-export function scrubInternalIds(text, citationMap = null) {
-  let output = String(text || "");
+const PROTECTED_SCRUB_RE = /```[\s\S]*?(?:```|$)|`[^`\n]+`|https?:\/\/[^\s)>\]"']+/g;
+const SCRUB_REMOVED_SENTINEL = "\uE000\uFFFE\uE000";
+const BARE_ID_WITH_NOUN_RE = /\b(post|tweet|reply|comment|thread|image|photo|video|clip|media|link|page|source|article|item|id)([ \t]+)([pml]\d{1,3})\b/gi;
+
+function hasRecentCitationBefore(contextBefore, whole, offset, citeAs) {
+  if (!citeAs) return false;
+  const fullBefore = `${contextBefore}${whole.slice(0, offset)}`;
+  const lastNewline = fullBefore.lastIndexOf("\n");
+  const sameLine = lastNewline >= 0 ? fullBefore.slice(lastNewline + 1) : fullBefore;
+  return sameLine.slice(Math.max(0, sameLine.length - 80)).includes(citeAs);
+}
+
+function scrubUnprotectedSegment(segment, citationMap, contextBefore = "") {
+  let output = segment;
   if (!output) return output;
+
   output = output.replace(/\[truncated:\s*get\s+[pml]\d+\s+for full text\]/gi, "the post is truncated");
-  output = output.replace(/(?:[([]\s*lookup\/analyze as\s+[pml]\d+\s*[)\]]|[;,]?\s*lookup\/analyze as\s+[pml]\d+)/g, "");
-  output = output.replace(/[(\[]([pml]\d{1,3})[)\]]/g, (match, id, offset, whole) => {
-    const citeAs = citationMap?.get(id) || "";
-    // "@alice's post [p1]" should lose the id, not become "@alice's post @alice".
-    if (citeAs && whole.slice(Math.max(0, offset - 80), offset).includes(citeAs)) return "";
-    return citeAs;
+  output = output.replace(/(?:[([]\s*lookup\/analyze as\s+[pml]\d+\s*[)\]]|[;,]?\s*lookup\/analyze as\s+[pml]\d+)/gi, SCRUB_REMOVED_SENTINEL);
+
+  output = output.replace(/(\[([pml]\d{1,3})\](?!\()|\(([pml]\d{1,3})\))/g, (match, _whole, bracketId, parenId, offset, whole) => {
+    const id = bracketId || parenId;
+    if (citationMap) {
+      const citeAs = citationMap.get(id) || "";
+      if (!citeAs) return match;
+      // "@alice's post [p1]" should lose the id, not become "@alice's post @alice".
+      if (hasRecentCitationBefore(contextBefore, whole, offset, citeAs)) return SCRUB_REMOVED_SENTINEL;
+      return citeAs;
+    }
+    return bracketId ? SCRUB_REMOVED_SENTINEL : match;
   });
-  output = output.replace(/\b([pml]\d{1,3})\b/g, (match, id) => {
-    return citationMap?.get(id) ?? match;
-  });
-  return output
-    .replace(/[ \t]{2,}/g, " ")
-    .replace(/ +([,.;:!?)\]])/g, "$1");
+
+  if (citationMap) {
+    output = output.replace(BARE_ID_WITH_NOUN_RE, (match, noun, space, id, offset, whole) => {
+      if (id !== id.toLowerCase()) return match;
+      const citeAs = citationMap.get(id) || "";
+      if (!citeAs) return match;
+      if (hasRecentCitationBefore(contextBefore, whole, offset, citeAs)) {
+        return `${noun}${SCRUB_REMOVED_SENTINEL}`;
+      }
+      if (noun.toLowerCase() === "id" || citeAs.toLowerCase().startsWith(`${noun.toLowerCase()} `)) {
+        return citeAs;
+      }
+      return `${noun}${space}${citeAs}`;
+    });
+  }
+
+  if (output.includes(SCRUB_REMOVED_SENTINEL)) {
+    const token = SCRUB_REMOVED_SENTINEL;
+    output = output
+      .replace(new RegExp(`${token}(?:[ \\t]*${token})+`, "g"), token)
+      .replace(new RegExp(`([ \\t]+)${token}([,.;:!?\\)\\]\\}])`, "g"), "$2")
+      .replace(new RegExp(`([ \\t]+)${token}([ \\t]+)`, "g"), " ")
+      .replace(new RegExp(`(^|\\n)([ \\t]*)${token}[ \\t]+`, "g"), "$1$2")
+      .replace(new RegExp(`[ \\t]+${token}(?=$|\\r?\\n)`, "g"), "")
+      .replace(new RegExp(token, "g"), "");
+  }
+
+  return output;
 }
 
 /**
- * Streaming wrapper: scrub deltas only at flush boundaries, holding back a short
- * tail that could still grow into an internal id token.
+ * Remove internal id grammar (p3, [m1], (l4)) from user-facing text while preserving
+ * code blocks, inline code, URLs, Markdown links, indentation, and normal prose.
+ */
+export function scrubInternalIds(text, citationMap = null, prefixContext = "") {
+  const input = String(text || "");
+  if (!input) return input;
+
+  let result = "";
+  let lastIndex = 0;
+  PROTECTED_SCRUB_RE.lastIndex = 0;
+  for (const match of input.matchAll(PROTECTED_SCRUB_RE)) {
+    const index = match.index ?? 0;
+    if (index > lastIndex) {
+      result += scrubUnprotectedSegment(
+        input.slice(lastIndex, index),
+        citationMap,
+        `${prefixContext}${result}`
+      );
+    }
+    result += match[0];
+    lastIndex = index + match[0].length;
+  }
+  if (lastIndex < input.length) {
+    result += scrubUnprotectedSegment(
+      input.slice(lastIndex),
+      citationMap,
+      `${prefixContext}${result}`
+    );
+  }
+  return result;
+}
+
+/**
+ * Streaming wrapper: scrub deltas at safe boundaries, keeping a rolling tail for
+ * cross-chunk deduplication and holding back safely around code fences, URLs, and brackets.
  */
 export function createStreamingIdScrubber(emit, citationMap) {
   let pending = "";
-  const HOLD_BACK_CHARS = 24;
-  const safeCutIndex = (text) => {
-    const windowStart = Math.max(0, text.length - HOLD_BACK_CHARS);
-    for (let index = text.length - 1; index >= windowStart; index -= 1) {
-      if (text[index] === "[" || text[index] === "(") return index;
-    }
-    const trailing = text.match(/[pmlPML]\d{0,3}$/);
-    if (trailing) return text.length - trailing[0].length;
-    return text.length;
+  let recentEmitted = "";
+  let inFence = false;
+
+  const emitRaw = (chunk) => {
+    if (!chunk) return;
+    recentEmitted = (recentEmitted + chunk).slice(-120);
+    emit(chunk);
   };
+
+  const emitScrubbed = (chunk) => {
+    if (!chunk) return;
+    const scrubbed = scrubInternalIds(chunk, citationMap, recentEmitted);
+    if (scrubbed) emitRaw(scrubbed);
+  };
+
+  const safeCutOutsideFence = (text) => {
+    const trailingTicks = text.match(/`{1,2}$/);
+    if (trailingTicks && !text.slice(0, -trailingTicks[0].length).endsWith("`")) {
+      return text.length - trailingTicks[0].length;
+    }
+
+    const lastTick = text.lastIndexOf("`");
+    if (lastTick >= 0 && text.length - lastTick <= 200) {
+      const tickCount = (text.slice(0, lastTick + 1).match(/`/g) || []).length;
+      if (tickCount % 2 === 1) return lastTick;
+    }
+
+    const urlTail = text.match(/https?:\/\/[^\s)>\]"']*$/i);
+    if (urlTail && urlTail[0].length <= 256) {
+      return text.length - urlTail[0].length;
+    }
+    const partialHttp = text.match(/\bhttps?(?::\/?)?$/i);
+    if (partialHttp) {
+      return text.length - partialHttp[0].length;
+    }
+
+    let cut = text.length;
+    const windowStart = Math.max(0, text.length - 48);
+    for (let index = text.length - 1; index >= windowStart; index -= 1) {
+      const ch = text[index];
+      if (ch === "[" || ch === "(") {
+        cut = index;
+        break;
+      }
+      if (ch === "]" || ch === ")") {
+        if (index === text.length - 1) {
+          const openBracket = text.lastIndexOf("[", index);
+          if (openBracket >= windowStart) cut = openBracket;
+        }
+        break;
+      }
+    }
+
+    if (cut === text.length) {
+      const nounTail = text.match(/(?:^|\s)(?:post|tweet|reply|comment|thread|image|photo|video|clip|media|link|page|source|article|item|id)(?:[ \t]+(?:[pml]\d{0,3})?)?$/i);
+      if (nounTail && nounTail[0].length <= 32) {
+        cut = text.length - nounTail[0].length;
+      }
+    }
+
+    while (cut > 0 && (text[cut - 1] === " " || text[cut - 1] === "\t")) {
+      cut -= 1;
+    }
+    return cut;
+  };
+
+  const drain = (finalFlush = false) => {
+    while (pending) {
+      if (inFence) {
+        const closeIdx = pending.indexOf("```");
+        if (closeIdx >= 0) {
+          emitRaw(pending.slice(0, closeIdx + 3));
+          pending = pending.slice(closeIdx + 3);
+          inFence = false;
+          continue;
+        }
+        if (finalFlush) {
+          emitRaw(pending);
+          pending = "";
+          break;
+        }
+        const trailingTicks = pending.match(/`{1,2}$/);
+        const keep = trailingTicks ? trailingTicks[0].length : 0;
+        const safeLen = pending.length - keep;
+        if (safeLen > 0) {
+          emitRaw(pending.slice(0, safeLen));
+          pending = pending.slice(safeLen);
+        }
+        break;
+      }
+
+      const openIdx = pending.indexOf("```");
+      if (openIdx >= 0) {
+        emitScrubbed(pending.slice(0, openIdx));
+        emitRaw("```");
+        pending = pending.slice(openIdx + 3);
+        inFence = true;
+        continue;
+      }
+
+      if (finalFlush) {
+        emitScrubbed(pending);
+        pending = "";
+        break;
+      }
+
+      const cut = safeCutOutsideFence(pending);
+      if (cut <= 0) break;
+      const safe = pending.slice(0, cut);
+      pending = pending.slice(cut);
+      emitScrubbed(safe);
+      break;
+    }
+  };
+
   return {
     push(chunk) {
       pending += String(chunk || "");
-      const cut = safeCutIndex(pending);
-      if (!cut) return;
-      const safe = pending.slice(0, cut);
-      pending = pending.slice(cut);
-      const scrubbed = scrubInternalIds(safe, citationMap);
-      if (scrubbed) emit(scrubbed);
+      drain(false);
     },
     flush() {
-      if (!pending) return;
-      const rest = pending;
-      pending = "";
-      const scrubbed = scrubInternalIds(rest, citationMap);
-      if (scrubbed) emit(scrubbed);
+      drain(true);
     }
   };
 }
@@ -509,6 +706,11 @@ export function collectContextProfiles(context) {
     const compacted = compactProfile(profile);
     const key = String(compacted?.handle || "").toLowerCase();
     if (!compacted || !key || seen.has(key)) return;
+    if (String(compacted.error || "").trim()) return;
+    const hasBio = Boolean(String(compacted.bio || "").trim());
+    const hasRecentPosts = Array.isArray(compacted.recentPosts)
+      && compacted.recentPosts.some((post) => Boolean(String(post?.text || "").trim()));
+    if (!hasBio && !hasRecentPosts) return;
     seen.add(key);
     profiles.push(compacted);
   };

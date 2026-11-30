@@ -139,10 +139,20 @@ export function extractProviderError(data) {
 }
 export function isContextSizeError(data) {
   const err = data?.error;
-  if (err && typeof err === "object" && err.type === "exceed_context_size_error") return true;
+  if (err && typeof err === "object") {
+    if (err.type === "exceed_context_size_error" || err.code === "context_length_exceeded") return true;
+  }
   const message = String(extractProviderError(data) || "").toLowerCase();
   if (!message) return false;
   if (message.includes("exceeds the available context size")) return true;
+  if (message.includes("maximum context length") && /(resulted in|requested|tokens)/.test(message)) return true;
+  if (
+    message.includes("prompt is too long")
+    || message.includes("input tokens exceed")
+    || message.includes("context length exceeded")
+    || message.includes("exceeds the model")
+    || message.includes("token limit")
+  ) return true;
   if (/context (window|size|length)/.test(message) && /exceed|too (large|big|small)|larger than|not enough/.test(message)) return true;
   return false;
 }
