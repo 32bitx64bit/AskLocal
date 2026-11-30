@@ -86,13 +86,18 @@ export const X_SEARCH_TOOL = {
   type: "function",
   function: {
     name: "x_search",
-    description: "Search X/Twitter posts. Returns post ids you can open with get.",
+    description: "Search X/Twitter posts (supports operators like from:handle, \"exact phrase\", since:YYYY-MM-DD, min_faves:50). Returns post ids you can open with get.",
     parameters: {
       type: "object",
       properties: {
         query: {
           type: "string",
           description: "Focused search query."
+        },
+        sort: {
+          type: "string",
+          enum: ["top", "latest"],
+          description: "Sort order: 'top' (default, notable/relevant posts) or 'latest' (chronological/breaking)."
         }
       },
       required: ["query"],

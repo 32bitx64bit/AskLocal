@@ -16,7 +16,7 @@
 
   const MAX_TITLE = 240;
   const MAX_SNIPPET = 520;
-  const MIN_TITLE_TEXT = 6;
+  const MIN_TITLE_TEXT = 2;
   const MIN_SNIPPET_TEXT = 40;
 
   // Text that is never a result title. Single-phrase, anchored.
@@ -24,13 +24,21 @@
     /^(cached|similar(\s+pages)?|translate(\s+this\s+page)?|view\s+cache|more(\s+results)?|all\s+results|next(\s+page)?|previous(\s+page)?|prev|images?|videos?|news|maps|shopping|web|books|flights|finance|sign\s+in|log\s+in|login|sign\s+up|feedback|report|share|save|bookmark|visit\s+(site|page|website)?|go\s+to\s+(site|website)|anonymous\s+view|open\s+(in\s+new\s+tab|link)|remove|not\s+interested|why\s+this\s+ad|sponsored|ad|menu|search|filter|tools|settings)$/i;
 
   // Class/id fragments that mark non-organic regions. Nodes matching these are
-  // dropped before extraction so sidebars, carousels and knowledge panels do
-  // not leak in as results.
+  // dropped before extraction so sidebars, carousels and ads do not leak in as results.
   const NOISE_CLASS_RE =
-    /\b(menu|sidebar|side-bar|footer|header|navbar|navigation|pagination|pager|related|related-searches|people-also|trending|carousel|cookie|consent|gdpr|promo|advert|advertisement|sponsor|sponsored|social|comment|breadcrumb|knowledge|weather|stock|calculator|local-results|maps-and-directions|image-result|video-result|news-card|story-card|top-stories|discover|explore)\b/i;
+    /\b(menu|sidebar|side-bar|footer|header|navbar|navigation|pagination|pager|related|related-searches|people-also|trending|carousel|cookie|consent|gdpr|promo|advert|advertisement|sponsor|sponsored|social|comment|breadcrumb|weather|stock|calculator|local-results|maps-and-directions|image-result|discover|explore)\b/i;
+
+  const LAYOUT_MODIFIER_TOKEN_RE =
+    /^(?:(?:[a-z0-9-]+-)?(?:has|with|no)-(?:sidebar|side-bar|header|footer|menu|nav|navigation)|page-header|layout-[a-z0-9-]+)$/i;
 
   const NOISE_TAG_SELECTOR =
     "script,style,noscript,template,svg,canvas,iframe,form,button,select,aside,nav,header,footer";
+
+  const ALLOWED_GOOGLE_SUBDOMAIN_RE =
+    /^(?:(?:scholar|docs|drive|cloud|developers|news|books|patents|play|store|fonts|firebase|colab\.research)\.google(?:\.[a-z]{2,3})+|(?:blog|ai|research)\.google)$/i;
+
+  const SERP_NAV_HOST_RE =
+    /^(?:accounts|policies|consent|myaccount|support)\.(?:google|yahoo|bing|duckduckgo|brave|startpage)\.[a-z.]+$|^(?:search\.brave\.com|html\.duckduckgo\.com|duckduckgo\.com|startpage\.com|bing\.com|search\.yahoo\.com|r\.search\.yahoo\.com|consent\.yahoo\.com|login\.yahoo\.com)$/i;
 
   // Query params whose value is the real destination URL (redirect unwrapping).
   const REDIRECT_PARAM_KEYS = [
@@ -43,12 +51,26 @@
   }
 
   // Light cleanup for titles captured in universal (no-hint) mode: drop a
-  // trailing URL breadcrumb (" ... › a › b") that some engines append to the
-  // title link. Hinted engines use a dedicated title element so skip there.
-  function cleanTitleNoise(title) {
+  // trailing URL breadcrumb (" ... › a › b"), or keep the headline when the
+  // leading prefix is a host/domain breadcrumb ("site.com › news › Headline").
+  function cleanTitleNoise(title, host = "") {
     const chevron = title.indexOf("\u203a");
-    if (chevron > 0) return title.slice(0, chevron).trim();
-    return title;
+    if (chevron <= 0) return title;
+    const prefix = title.slice(0, chevron).trim();
+    const normalizedHost = normalizeHost(host);
+    const normalizedPrefix = normalizeHost(prefix);
+    const prefixLooksLikeHost = (prefix.includes(".") && !/\s/.test(prefix))
+      || (normalizedHost && normalizedPrefix && (
+        normalizedPrefix === normalizedHost
+        || normalizedPrefix.endsWith("." + normalizedHost)
+        || normalizedHost.endsWith("." + normalizedPrefix)
+      ));
+    if (prefixLooksLikeHost) {
+      const lastChevron = title.lastIndexOf("\u203a");
+      const after = title.slice(lastChevron + 1).trim();
+      if (after && after.length >= MIN_TITLE_TEXT && !isBoilerplate(after)) return after;
+    }
+    return prefix;
   }
 
   // Last-resort title built from the URL when no readable title text is present.
@@ -82,18 +104,22 @@
   function isInternalLink(url, originHosts) {
     const host = normalizeHost(url.hostname);
     if (!host) return true;
+    if (ALLOWED_GOOGLE_SUBDOMAIN_RE.test(host)) return false;
     return originHosts.some((origin) => {
       const o = normalizeHost(origin);
+      if (o === "google.com" || /^google\.[a-z.]+$/i.test(o)) {
+        return host === o
+          || (/^(?:accounts|policies|maps|consent|myaccount|support|images|translate)\./i.test(host) && host.endsWith("." + o));
+      }
       return host === o || host.endsWith("." + o) || o.endsWith("." + host);
     });
   }
 
   function isNoiseHost(host, originHosts) {
     const h = normalizeHost(host);
-    // Drop the engine's own hosts plus generic noise hosts that appear in nav.
-    const noise = ["google", "bing", "duckduckgo", "brave", "startpage",
-      "microsoft", "msn", "live", "yahoo", "baidu", "yandex", "ecosia"];
-    if (noise.some((n) => h === n || h.endsWith("." + n))) return true;
+    if (!h) return true;
+    if (ALLOWED_GOOGLE_SUBDOMAIN_RE.test(h)) return false;
+    if (SERP_NAV_HOST_RE.test(h)) return true;
     return isInternalLink({ hostname: h }, originHosts);
   }
 
@@ -255,12 +281,26 @@
     }
     if (!scored.length) return null;
 
-    // Prefer a non-boilerplate anchor with the longest text (the title link).
-    let chosen = null;
-    for (const item of scored) {
-      if (item.boilerplate) continue;
-      if (item.len < MIN_TITLE_TEXT) continue;
-      if (!chosen || item.len > chosen.len) chosen = item;
+    let titleNode = null;
+    if (hints && hints.title && card.querySelector) {
+      titleNode = card.querySelector(hints.title);
+    }
+    const titleAnchor = titleNode
+      ? (titleNode.matches && titleNode.matches("a[href]")
+        ? titleNode
+        : (titleNode.closest && titleNode.closest("a[href]")) || (titleNode.querySelector && titleNode.querySelector("a[href]")))
+      : null;
+    const hintedChoice = titleAnchor ? scored.find((item) => item.a === titleAnchor) : null;
+
+    // Prefer the title node's anchor when hints.title identifies one; otherwise
+    // pick the non-boilerplate anchor with the longest text.
+    let chosen = hintedChoice || null;
+    if (!chosen) {
+      for (const item of scored) {
+        if (item.boilerplate) continue;
+        if (item.len < MIN_TITLE_TEXT) continue;
+        if (!chosen || item.len > chosen.len) chosen = item;
+      }
     }
     // Fallback: any anchor with usable text.
     if (!chosen) {
@@ -273,15 +313,23 @@
     // Prefer an explicit title element when hints name one (authoritative),
     // otherwise fall back to the title link's own text.
     let title = "";
-    if (hints && hints.title && card.querySelector) {
-      const node = card.querySelector(hints.title);
-      if (node) title = cleanText(node.textContent);
+    let titleFromHint = false;
+    if (titleNode) {
+      const hintedText = cleanText(titleNode.textContent);
+      if (hintedText.length >= MIN_TITLE_TEXT && !isBoilerplate(hintedText)) {
+        title = hintedText;
+        titleFromHint = true;
+      }
     }
-    if (!title || title.length < MIN_TITLE_TEXT || isBoilerplate(title)) {
+    if (!titleFromHint) {
       title = cleanText(chosen.text);
+      if (!title || title.length < MIN_TITLE_TEXT || isBoilerplate(title)) {
+        title = cleanText(titleNode ? titleNode.textContent : "");
+      }
+      title = pickTitleFromHeading(card, title);
+      title = cleanTitleNoise(title, chosen.host);
     }
-    title = pickTitleFromHeading(card, title);
-    title = cleanTitleNoise(title).slice(0, MAX_TITLE);
+    title = title.slice(0, MAX_TITLE);
     // The link is the priority. If the title is still weak (a raw URL, a nav
     // label that slipped through, etc.) derive a readable title from the URL
     // rather than discarding the result.
@@ -311,6 +359,49 @@
     }
   }
 
+  function hasNoiseClassOrId(node) {
+    const tokens = `${node.className || ""} ${node.id || ""}`
+      .trim()
+      .split(/\s+/)
+      .filter((token) => token && !LAYOUT_MODIFIER_TOKEN_RE.test(token));
+    if (!tokens.length) return false;
+    return NOISE_CLASS_RE.test(tokens.join(" "));
+  }
+
+  function containsSearchContent(node, baseUrl, originHosts, hints) {
+    if (!node.querySelectorAll) return false;
+    if (hints && hints.container) {
+      try {
+        if (node.querySelector(hints.container)) return true;
+      } catch {
+        /* ignore invalid selector */
+      }
+    }
+    let resultCards = 0;
+    for (const el of node.querySelectorAll("[class],[id]")) {
+      if (looksLikeResultClass(el)) {
+        resultCards += 1;
+        if (resultCards >= 3) return true;
+      }
+    }
+    let externalLinks = 0;
+    for (const a of node.querySelectorAll("a[href]")) {
+      const raw = a.getAttribute("href") || "";
+      if (!raw || raw.startsWith("#") || raw.startsWith("javascript:")) continue;
+      let url;
+      try {
+        url = new URL(unwrapRedirect(raw, baseUrl));
+      } catch {
+        continue;
+      }
+      if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+      if (isNoiseHost(url.hostname, originHosts) || isInternalLink(url, originHosts)) continue;
+      externalLinks += 1;
+      if (externalLinks >= 3) return true;
+    }
+    return false;
+  }
+
   function extract(root, options) {
     const opts = options || {};
     const baseUrl = opts.origin || (typeof location !== "undefined" && location.href) || "";
@@ -330,12 +421,15 @@
       const parent = node.parentElement;
       if (parent) parent.removeChild(node);
     });
-    // Drop nodes whose class/id mark noise regions (best effort, depth-limited).
+    // Drop nodes whose class/id mark noise regions without pruning layout wrappers or result lists.
     workingRoot.querySelectorAll("[class],[id]").forEach((node) => {
-      if (NOISE_CLASS_RE.test(`${node.className || ""} ${node.id || ""}`)) {
-        const parent = node.parentElement;
-        if (parent && !looksLikeResultClass(node)) parent.removeChild(node);
-      }
+      const parent = node.parentElement;
+      if (!parent) return;
+      if (node.tagName === "BODY" || node.tagName === "MAIN" || node.tagName === "HTML") return;
+      if (looksLikeResultClass(node)) return;
+      if (!hasNoiseClassOrId(node)) return;
+      if (containsSearchContent(node, baseUrl, originHosts, hints)) return;
+      parent.removeChild(node);
     });
 
     const candidates = resolveCandidates(workingRoot, hints);
@@ -393,8 +487,10 @@
   const CLICK_COOLDOWN_MS = 20000;
   const clickLog = global.__asklocalSerpClicks || (global.__asklocalSerpClicks = new WeakMap());
 
-  function pageText(doc) {
-    const title = doc.title || "";
+  const SERP_TITLE_RE = /\s(?:-\s*(?:Brave Search|Google Search|Startpage|Bing)|(?:at|—|-)\s*DuckDuckGo)\s*$/i;
+
+  function pageText(doc, { includeTitle = true } = {}) {
+    const title = includeTitle ? (doc.title || "") : "";
     const heading = doc.querySelector ? Array.from(doc.querySelectorAll("h1,h2,[role='heading']"))
       .slice(0, 4)
       .map((el) => el.textContent || "")
@@ -557,12 +653,15 @@
       return { detected: false, kind: "", requiresHuman: false, clickable: false, autoSolving: false, label: "" };
     }
 
-    const text = pageText(doc);
+    const rawTitle = doc.title || "";
+    const isSerpTitle = SERP_TITLE_RE.test(rawTitle);
+    const text = pageText(doc, { includeTitle: !isSerpTitle });
     const linkCount = doc.querySelectorAll("a[href]").length;
     const thinPage = text.length < 2800 && linkCount < 16;
     const puzzle = deepQuery(doc, PUZZLE_SELECTOR) || deepQuery(doc, SLIDER_PUZZLE_SELECTOR);
     const widget = deepQuery(doc, WIDGET_SELECTOR);
-    const strongText = CHALLENGE_TEXT_RE.test(doc.title || "") || CHALLENGE_TEXT_RE.test(text);
+    const effectiveTitle = isSerpTitle ? "" : rawTitle;
+    const strongText = CHALLENGE_TEXT_RE.test(effectiveTitle) || CHALLENGE_TEXT_RE.test(text);
     const urlHint = challengeUrlHint();
     const modal = findModalChallenge(doc);
     const detected = Boolean(puzzle || widget || urlHint || modal || (thinPage && strongText));
@@ -695,9 +794,11 @@
     const doc = (root && (root.ownerDocument || (root.nodeType === 9 ? root : null)))
       || (typeof document !== "undefined" ? document : null)
       || root;
-    const scope = findModalChallenge(doc) || doc;
+    const modal = findModalChallenge(doc);
+    const explicitSignal = Boolean(deepQuery(doc, WIDGET_SELECTOR) || modal || challengeUrlHint());
+    const scope = modal || doc;
     const target = findChallengeClickTarget(scope);
-    const fallback = target ? null : fallbackChallengeClickTarget(scope);
+    const fallback = (!target && explicitSignal) ? fallbackChallengeClickTarget(scope) : null;
     if (!target && !fallback) return { ...info, clickable: false, clicked: false };
     const el = target || fallback;
     const lastClick = clickLog.get(el);

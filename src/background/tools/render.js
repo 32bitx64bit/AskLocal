@@ -134,6 +134,27 @@ function renderGetSingle(result, context, maxChars) {
   return "";
 }
 
+/** Format a URL concisely as host/path while stripping www and tracking query params. */
+export function formatReadableUrlHint(value, maxChars = 85) {
+  try {
+    const url = new URL(String(value || ""));
+    const host = url.hostname.replace(/^www\./i, "");
+    const params = new URLSearchParams(url.search);
+    for (const key of Array.from(params.keys())) {
+      if (/^(?:utm_[a-z0-9_]+|fbclid|gclid|igshid|mc_cid|mc_eid|ref_src|ref_url)$/i.test(key)) {
+        params.delete(key);
+      }
+    }
+    const search = params.toString();
+    const path = url.pathname === "/" ? "" : url.pathname.replace(/\/+$/, "");
+    const full = `${host}${path}${search ? `?${search}` : ""}`;
+    return full.length > maxChars ? `${full.slice(0, maxChars - 1)}…` : full;
+  } catch {
+    const raw = String(value || "").trim();
+    return raw.length > maxChars ? `${raw.slice(0, maxChars - 1)}…` : raw;
+  }
+}
+
 function renderThread(thread, context, maxChars) {
   if (!thread) return "";
   // Assign short ids to the posts this read just added to the context.
@@ -150,9 +171,55 @@ function renderThread(thread, context, maxChars) {
     list.push(item);
     mediaByPost.set(item.contextId, list);
   }
+  const analysisByAlias = new Map();
+  for (const read of context?.mediaAnalyses ?? []) {
+    const alias = mediaAliasForTarget(context, read?.target);
+    if (!alias) continue;
+    const existing = analysisByAlias.get(alias);
+    if (!existing || (!existing.ok && read.ok)) analysisByAlias.set(alias, read);
+  }
   const extras = (tweet) => (mediaByPost.get(tweet?.contextId || `post:${tweet?.statusId}`) ?? [])
     .slice(0, 4)
-    .map((item) => `↳ ${item.mediaType} ${item.id}${item.altText ? ` (alt text: "${String(item.altText).replace(/\s+/g, " ").slice(0, 160)}")` : ""}`);
+    .map((item) => {
+      const alt = item.altText ? ` (alt text: "${String(item.altText).replace(/\s+/g, " ").slice(0, 160)}")` : "";
+      const head = `↳ ${item.mediaType} ${item.id}${alt}`;
+      const read = analysisByAlias.get(item.id);
+      if (!read) return `${head}: not analyzed`;
+      if (!read.ok) return `${head}: could not be analyzed (${String(read.error || "unknown error").replace(/\s+/g, " ").slice(0, 160)})`;
+      const lines = [`${head}, analysis:`];
+      const visual = trimStitchedAnalysis(String(read.analysis || "").trim(), 900);
+      lines.push(`  ${visual ? visual.replace(/\n/g, "\n  ") : "[no visual analysis returned]"}`);
+      const audio = trimStitchedAnalysis(String(read.audioAnalysis || "").trim(), 450);
+      if (audio) lines.push(`  Audio: ${audio.replace(/\n/g, "\n  ")}`);
+      return lines.join("\n");
+    });
+
+  const threadTweets = [
+    thread.root,
+    thread.quoted,
+    ...(thread.parents ?? []),
+    ...(thread.posts ?? [])
+  ].filter(Boolean);
+  const threadLinks = [];
+  const seenLinkIds = new Set();
+  for (const tweet of threadTweets) {
+    const candidates = [
+      ...(tweet.links ?? []).map((link) => ({ url: link?.url, title: link?.displayUrl || link?.title || "" })),
+      ...(tweet.card?.url ? [{ url: tweet.card.url, title: tweet.card.title || "" }] : [])
+    ];
+    for (const candidate of candidates) {
+      if (!candidate.url) continue;
+      const id = lookupItemAlias(context, "l", candidate.url);
+      if (!id || seenLinkIds.has(id)) continue;
+      seenLinkIds.add(id);
+      const urlHint = formatReadableUrlHint(candidate.url) || getHostname(candidate.url) || candidate.url;
+      const label = String(candidate.title || "").trim().slice(0, 100);
+      threadLinks.push(`- ${id}: ${label && label !== urlHint ? `"${label}" ` : ""}(${urlHint})`);
+      if (threadLinks.length >= 6) break;
+    }
+    if (threadLinks.length >= 6) break;
+  }
+
   const conversation = buildConversation({ selected: thread.root, quoted: thread.quoted, thread });
   const text = renderConversation(conversation, {
     caps: {
@@ -167,7 +234,8 @@ function renderThread(thread, context, maxChars) {
     aliasOf,
     extras
   });
-  return `${header}\n${text || thread.error || "No readable posts were returned."}`;
+  const linksBlock = threadLinks.length ? `\n\nLinks in this thread:\n${threadLinks.join("\n")}` : "";
+  return `${header}\n${text || thread.error || "No readable posts were returned."}${linksBlock}`;
 }
 
 function renderPage(result, context, maxChars) {
@@ -177,11 +245,19 @@ function renderPage(result, context, maxChars) {
   // Page links get short ids when the inspectable list is rebuilt.
   buildInspectableItems(context);
   const alias = lookupItemAlias(context, "l", result.target?.url || url) || lookupItemAlias(context, "l", url);
-  const header = `Page${alias ? ` ${alias}` : ""}: ${title ? `"${title}" ` : ""}(${url})`;
+  const host = page.siteName || getHostname(url);
+  const metaParts = [
+    host,
+    page.publishedAt ? `published ${String(page.publishedAt).trim()}` : "",
+    page.author ? `by ${String(page.author).trim()}` : ""
+  ].filter(Boolean);
+  const meta = metaParts.join("; ");
+  const header = `Page${alias ? ` ${alias}` : ""}: ${title ? `"${title}" ` : ""}${meta ? `(${meta}) — ` : ""}${url}`;
 
   const links = (page.links ?? []).slice(0, 6).map((link) => {
     const id = lookupItemAlias(context, "l", link.url);
-    return `- ${id ? `${id}: ` : ""}${String(link.title || "").slice(0, 100)} (${getHostname(link.url) || link.url})`;
+    const urlHint = formatReadableUrlHint(link.url) || getHostname(link.url) || link.url;
+    return `- ${id ? `${id}: ` : ""}${String(link.title || "").slice(0, 100)} (${urlHint})`;
   });
   const linksBlock = links.length ? `\nLinks on this page:\n${links.join("\n")}` : "";
   const text = normalizePlainText(page.text || page.description || "");
@@ -200,24 +276,48 @@ function renderWebSearch(result) {
   const lines = [`Web results for "${result.query}":`];
   if (!items.length) lines.push("No results.");
   for (const item of items) {
-    const host = getHostname(item.url) || item.url;
-    const snippet = String(item.snippet || "").replace(/\s+/g, " ").trim().slice(0, 240);
-    lines.push(`- ${item.id}: ${String(item.title || host).slice(0, 140)} (${host})${snippet ? `\n  ${snippet}` : ""}`);
+    const urlHint = formatReadableUrlHint(item.url) || getHostname(item.url) || item.url;
+    const snippet = String(item.snippet || "").replace(/\s+/g, " ").trim().slice(0, 360);
+    lines.push(`- ${item.id}: ${String(item.title || urlHint).slice(0, 140)} (${urlHint})${snippet ? `\n  ${snippet}` : ""}`);
   }
   if (items.length) lines.push("Open the relevant results with get (several ids in one call) before relying on them.");
   return lines.join("\n");
+}
+
+function formatXSearchCues(item) {
+  const cues = [];
+  const mediaList = Array.isArray(item.media) ? item.media : [];
+  const hasVideo = Boolean(item.hasVideo) || mediaList.some((m) => ["video", "movie"].includes(String(m?.type || m?.mediaType || "").toLowerCase()));
+  const hasImage = Boolean(item.hasImage) || mediaList.some((m) => ["image", "photo", "gif"].includes(String(m?.type || m?.mediaType || "").toLowerCase()));
+  const linkHosts = Array.isArray(item.linkHosts) && item.linkHosts.length
+    ? item.linkHosts
+    : (Array.isArray(item.links) ? item.links.map((l) => getHostname(l?.url || l)).filter(Boolean) : []);
+  const quotedAuthor = String(item.quotedAuthorHandle || item.quoted?.authorHandle || "").replace(/^@/, "");
+  const quotedStatusId = String(item.quotedStatusId || item.quoted?.statusId || "");
+  if (hasVideo) cues.push("[video]");
+  if (hasImage) cues.push("[image]");
+  if (linkHosts.length) cues.push(`[links: ${linkHosts.slice(0, 3).join(", ")}]`);
+  if (quotedAuthor) cues.push(`[quotes @${quotedAuthor}]`);
+  else if (quotedStatusId) cues.push("[quotes post]");
+  return cues.join(" ");
 }
 
 function renderXSearch(result) {
   if (!result.ok) return `X search failed: ${result.error || "no results"}`;
   const items = Array.isArray(result.results) ? result.results : [];
   const lines = [`X posts for "${result.query}":`];
+  if (result.source === "x_search_web_fallback") {
+    lines.push("(Note: live X search was unavailable; these are web-indexed snippets without dates or engagement — open with get for full context.)");
+  }
   if (!items.length) lines.push("No results.");
   for (const item of items) {
     const author = item.authorHandle ? `@${item.authorHandle}` : item.displayName || "unknown author";
     const meta = [item.postedAt, item.engagement].filter(Boolean).join(", ");
-    const text = String(item.text || "").replace(/\s+/g, " ").trim().slice(0, 280);
-    lines.push(`- [${item.id}] ${author}${meta ? ` (${meta})` : ""}: ${text || "[no readable text]"}${item.textTruncated ? " [truncated]" : ""}`);
+    const rawText = String(item.text || "").replace(/\s+/g, " ").trim();
+    const text = rawText.length > 400 ? `${rawText.slice(0, 400)}…` : rawText;
+    const cues = formatXSearchCues(item);
+    const suffix = [cues, item.textTruncated ? "[truncated]" : ""].filter(Boolean).join(" ");
+    lines.push(`- [${item.id}] ${author}${meta ? ` (${meta})` : ""}: ${text || "[no readable text]"}${suffix ? ` ${suffix}` : ""}`);
   }
   if (items.length) lines.push("Open posts with get to read the full text and replies.");
   return lines.join("\n");

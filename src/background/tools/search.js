@@ -1,7 +1,11 @@
 import { api } from "../api.js";
 import {
+  getHostname
+} from "../../lib/url.js";
+import {
   clampNumber,
-  normalizeSearchQuery
+  normalizeSearchQuery,
+  uniqueBy
 } from "../../lib/utils.js";
 import {
   collectWebSearchInBackground
@@ -24,24 +28,56 @@ import {
   isSearchToolEnabled
 } from "../tools/registry.js";
 
+function resolveSearchQuery(args, context) {
+  const explicit = normalizeSearchQuery(args?.query);
+  if (explicit) return explicit;
+  return normalizeSearchQuery(
+    buildContextSearchQuery(context?.originalQuestion, context).replace(/https?:\/\/\S+/g, " ")
+  );
+}
+
+function attachXPostCues(item, post) {
+  const media = Array.isArray(post?.media) ? post.media : [];
+  const hasImage = Boolean(post?.hasImage) || media.some((m) => ["image", "photo", "gif"].includes(String(m?.type || m?.mediaType || "").toLowerCase()));
+  const hasVideo = Boolean(post?.hasVideo) || media.some((m) => ["video", "movie"].includes(String(m?.type || m?.mediaType || "").toLowerCase()));
+  const linkHosts = Array.isArray(post?.linkHosts) && post.linkHosts.length
+    ? post.linkHosts
+    : uniqueBy(
+        [...(post?.links ?? []).map((l) => getHostname(l?.url)), post?.card?.url ? getHostname(post.card.url) : ""].filter(Boolean),
+        (host) => host
+      );
+  if (hasImage) item.hasImage = true;
+  if (hasVideo) item.hasVideo = true;
+  if (linkHosts.length) item.linkHosts = linkHosts;
+  if (post?.quotedAuthorHandle) item.quotedAuthorHandle = post.quotedAuthorHandle;
+  if (post?.quotedStatusId) item.quotedStatusId = post.quotedStatusId;
+  return item;
+}
+
 export async function xSearchTool(args, context, settings) {
   if (!isSearchToolEnabled(settings, "x")) {
     return { ok: false, tool: "x_search", error: "X search is disabled in AskLocal settings." };
   }
 
-  const query = normalizeSearchQuery(args.query || buildContextSearchQuery(context.originalQuestion, context));
+  const query = resolveSearchQuery(args, context);
   if (!query) return { ok: false, tool: "x_search", error: "Search query was empty." };
 
   const maxResults = clampNumber(args.max_results ?? args.maxResults ?? settings.maxBackgroundSearchResults, 1, 12, 6);
-  const search = await collectXSearchInBackground(query, maxResults, context, settings);
+  const sort = String(args.sort || "top").trim().toLowerCase() === "latest" ? "latest" : "top";
+  const search = await collectXSearchInBackground(query, maxResults, context, settings, { sort });
+  const resultSource = search.source === "x_search_web_fallback" ? "x_search_web_fallback" : (search.source || "x_search");
   const posts = (search.posts ?? [])
-    .map((post, index) => aliasPostItem(context, buildInspectablePostItem(post, "x_search", index)))
+    .map((post, index) => {
+      const item = aliasPostItem(context, buildInspectablePostItem(post, resultSource, index));
+      return item ? attachXPostCues(item, post) : null;
+    })
     .filter(Boolean);
   const result = {
     ok: search.ok,
     tool: "x_search",
     query,
-    source: "x_search",
+    sort,
+    source: resultSource,
     url: search.url,
     collectedAt: search.collectedAt,
     results: posts,
@@ -68,7 +104,7 @@ export async function webSearchTool(args, context, settings) {
     return { ok: false, tool: "web_search", error: "Browser web search is disabled in AskLocal settings." };
   }
 
-  const query = normalizeSearchQuery(args.query || buildContextSearchQuery(context.originalQuestion, context));
+  const query = resolveSearchQuery(args, context);
   if (!query) return { ok: false, tool: "web_search", error: "Search query was empty." };
 
   const maxResults = clampNumber(args.max_results ?? args.maxResults ?? settings.maxBackgroundSearchResults, 1, 12, 6);
@@ -112,7 +148,7 @@ export async function searchContextTool(args, context, settings) {
     return { ok: false, error: "Background search is disabled in AskLocal settings." };
   }
 
-  const query = normalizeSearchQuery(args.query || buildContextSearchQuery(context.originalQuestion, context));
+  const query = resolveSearchQuery(args, context);
   if (!query) return { ok: false, error: "Search query was empty." };
 
   const source = normalizeSearchSource(args.source || settings.backgroundSearchSource);

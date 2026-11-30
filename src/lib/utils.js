@@ -169,7 +169,6 @@ export function uniqueBy(items, getKey) {
 }
 export function normalizeSearchQuery(value) {
   return String(value || "")
-    .replace(/https?:\/\/\S+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }

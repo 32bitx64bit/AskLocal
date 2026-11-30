@@ -10,13 +10,16 @@ import {
 } from "../../lib/utils.js";
 
 export const FAVICON_CACHE = new Map();
-export async function buildResponseSources(context) {
-  const sources = [];
+const FALLBACK_SEARCH_SOURCE_LIMIT = 4;
 
-  const addSource = (source) => {
+export async function buildResponseSources(context) {
+  const openedSources = [];
+  const searchSources = [];
+
+  const pushSource = (sink, source) => {
     if (!source?.url || !isAllowedHttpUrl(source.url)) return;
     const url = source.url;
-    sources.push({
+    sink.push({
       url,
       title: String(source.title || source.label || getHostname(url) || "Source").trim().slice(0, 160),
       host: getHostname(url),
@@ -26,7 +29,8 @@ export async function buildResponseSources(context) {
   };
 
   (context.webReads ?? []).forEach((read) => {
-    addSource({
+    if (!read?.ok) return;
+    pushSource(openedSources, {
       url: read.page?.url || read.target?.url,
       title: read.page?.title || read.target?.title || read.page?.description,
       kind: "page",
@@ -35,7 +39,8 @@ export async function buildResponseSources(context) {
   });
 
   (context.deepThreads ?? []).forEach((read) => {
-    addSource({
+    if (!read?.ok) return;
+    pushSource(openedSources, {
       url: read.target?.url || read.thread?.root?.url,
       title: read.thread?.root?.text || read.target?.authorHandle || "X post",
       kind: "x_post",
@@ -47,7 +52,7 @@ export async function buildResponseSources(context) {
     [context.xPostContext.root, context.xPostContext.quoted]
       .filter(Boolean)
       .forEach((post) => {
-        addSource({
+        pushSource(openedSources, {
           url: post.url,
           title: post.text || post.authorHandle || "X post",
           kind: "x_post",
@@ -56,37 +61,48 @@ export async function buildResponseSources(context) {
       });
   }
 
-  (context.searchResults ?? []).forEach((read) => {
-    (read.results ?? []).forEach((item) => {
-      addSource({
-        url: item.url,
-        title: item.title || item.text || item.authorHandle,
-        kind: item.type === "post" ? "x_post" : "search_result",
-        source: read.tool || item.source
-      });
-    });
+  const hasOpenedReads = (context.webReads ?? []).some((read) => Boolean(read?.ok))
+    || (context.deepThreads ?? []).some((read) => Boolean(read?.ok));
 
-    (read.search?.searches ?? []).forEach((search) => {
-      (search.results ?? []).forEach((item) => {
-        addSource({
+  if (!hasOpenedReads) {
+    (context.searchResults ?? []).forEach((read) => {
+      if (!read?.ok) return;
+      (read.results ?? []).forEach((item) => {
+        pushSource(searchSources, {
           url: item.url,
-          title: item.title || item.snippet,
-          kind: "search_result",
-          source: search.source
+          title: item.title || item.text || item.authorHandle,
+          kind: item.type === "post" ? "x_post" : "search_result",
+          source: read.tool || item.source
         });
       });
-      (search.posts ?? []).forEach((post) => {
-        addSource({
-          url: post.url,
-          title: post.text || post.authorHandle,
-          kind: "x_post",
-          source: search.source
+
+      (read.search?.searches ?? []).forEach((search) => {
+        if (search?.ok === false) return;
+        (search.results ?? []).forEach((item) => {
+          pushSource(searchSources, {
+            url: item.url,
+            title: item.title || item.snippet,
+            kind: "search_result",
+            source: search.source
+          });
+        });
+        (search.posts ?? []).forEach((post) => {
+          pushSource(searchSources, {
+            url: post.url,
+            title: post.text || post.authorHandle,
+            kind: "x_post",
+            source: search.source
+          });
         });
       });
     });
-  });
+  }
 
-  const uniqueSources = uniqueBy(sources, (source) => normalizeSourceUrl(source.url)).slice(0, 8);
+  const combined = [
+    ...openedSources,
+    ...uniqueBy(searchSources, (source) => normalizeSourceUrl(source.url)).slice(0, FALLBACK_SEARCH_SOURCE_LIMIT)
+  ];
+  const uniqueSources = uniqueBy(combined, (source) => normalizeSourceUrl(source.url)).slice(0, 8);
   return Promise.all(uniqueSources.map(attachSourceIcon));
 }
 export async function attachSourceIcon(source) {

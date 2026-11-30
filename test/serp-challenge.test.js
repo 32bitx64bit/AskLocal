@@ -203,3 +203,123 @@ test("a hidden or zero-size control is never clicked", () => {
   serp.tryPassChallenge(doc);
   assert.equal(clicks, 0);
 });
+
+test("SERP titles containing challenge words do not trigger false-positive bot checks", () => {
+  for (const title of [
+    "proof of work - Brave Search",
+    "just a moment at DuckDuckGo",
+    "unusual traffic - Google Search",
+    "bot detection - Startpage",
+    "I'm not a robot - Bing",
+    "bot check — DuckDuckGo"
+  ]) {
+    const { serp, doc } = setup(`
+      <div class="snippet" data-pos="1">
+        <a class="title" href="https://example.com/article">Understanding Proof of Work</a>
+        <div class="snippet-description">A normal search result snippet describing consensus protocols.</div>
+      </div>
+    `);
+    doc.title = title;
+    const info = serp.inspectChallenge(doc);
+    assert.equal(info.detected, false, `must not trigger on title "${title}"`);
+  }
+});
+
+test("tryPassChallenge never uses fallback click on thinPage+strongText without widget/modal/urlHint", () => {
+  const { serp, doc } = setup(`
+    <h1>Unusual traffic on the highway</h1>
+    <button type="button" id="unrelated">Search Settings</button>
+    <a href="https://example.com/1">Result</a>
+  `);
+  let clicks = 0;
+  doc.querySelector("#unrelated").addEventListener("click", () => { clicks += 1; });
+  const info = serp.inspectChallenge(doc);
+  assert.equal(info.detected, true);
+  assert.equal(info.clickable, false);
+  const attempt = serp.tryPassChallenge(doc);
+  assert.equal(attempt.clicked, false);
+  assert.equal(clicks, 0);
+});
+
+test("extract keeps news-card/top-stories/knowledge and layout-with-sidebar containers", () => {
+  const { serp, doc } = setup(`
+    <div class="layout-with-sidebar">
+      <div class="page-header">
+        <div class="news-card">
+          <a href="https://news.example.com/story-1">Breaking Climate Accord Reached</a>
+          <p>Delegates finalized the agreement after overnight negotiations in Geneva.</p>
+        </div>
+        <div class="top-stories">
+          <div class="item">
+            <a href="https://science.example.org/nasa-mission">NASA</a>
+            <p>Space agency announces lunar rover timeline for the upcoming launch window.</p>
+          </div>
+        </div>
+        <div class="knowledge">
+          <div class="card">
+            <a href="https://www.bbc.com/news/world">BBC</a>
+            <p>International public broadcaster coverage and live world news updates.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+    <footer class="site-footer"><a href="https://spam.example.com/privacy">Privacy</a></footer>
+  `);
+  const results = serp.extract(doc, { originHosts: ["brave.com"], maxResults: 10 });
+  const urls = results.map((r) => r.url);
+  assert.ok(urls.includes("https://news.example.com/story-1"));
+  assert.ok(urls.includes("https://science.example.org/nasa-mission"));
+  assert.ok(urls.includes("https://www.bbc.com/news/world"));
+  assert.ok(!urls.includes("https://spam.example.com/privacy"));
+  const nasa = results.find((r) => r.url === "https://science.example.org/nasa-mission");
+  assert.equal(nasa.title, "NASA");
+});
+
+test("extract prefers hints.title anchor over longer sitelink anchor and preserves hinted title", () => {
+  const { serp, doc } = setup(`
+    <div class="MjjYud">
+      <a href="https://docs.example.org/guide"><h3>Official Guide › v2</h3></a>
+      <div class="VwiC3b">Complete documentation and API reference for building applications cleanly.</div>
+      <a href="https://docs.example.org/long-sitelink">Explore Our Entire Historical Archive and Frequently Asked Questions</a>
+    </div>
+  `);
+  const results = serp.extract(doc, {
+    originHosts: ["google.com"],
+    hints: { container: "div.MjjYud", title: "h3", snippet: "div.VwiC3b" }
+  });
+  assert.equal(results.length, 1);
+  assert.equal(results[0].url, "https://docs.example.org/guide");
+  assert.equal(results[0].title, "Official Guide › v2");
+});
+
+test("extract handles domain breadcrumbs without discarding headline and allows non-SERP Google/Yahoo/Microsoft hosts", () => {
+  const { serp, doc } = setup(`
+    <div class="result">
+      <a href="https://site.com/news/headline">site.com › news › Major Policy Announcement</a>
+      <p>Official summary of the policy announcement released earlier today.</p>
+    </div>
+    <div class="result">
+      <a href="https://blog.google/technology/ai/update/">Google AI Blog Update</a>
+      <p>Research notes and model benchmarks published on the official Google blog.</p>
+    </div>
+    <div class="result">
+      <a href="https://scholar.google.com/scholar?q=transformers">Google Scholar Paper</a>
+      <p>Academic citations and peer-reviewed publications indexed on Google Scholar.</p>
+    </div>
+    <div class="result">
+      <a href="https://yahoo.com/news/economy">Yahoo News Economy Report</a>
+      <p>Market analysis and economic indicators reported by Yahoo News today.</p>
+    </div>
+    <div class="result">
+      <a href="https://www.google.com/preferences">Google Search Settings</a>
+      <p>Configure your Google Search preferences and SafeSearch options here.</p>
+    </div>
+  `);
+  const results = serp.extract(doc, { originHosts: ["google.com"], maxResults: 10 });
+  const byUrl = new Map(results.map((r) => [r.url, r]));
+  assert.equal(byUrl.get("https://site.com/news/headline")?.title, "Major Policy Announcement");
+  assert.ok(byUrl.has("https://blog.google/technology/ai/update/"));
+  assert.ok(byUrl.has("https://scholar.google.com/scholar?q=transformers"));
+  assert.ok(byUrl.has("https://yahoo.com/news/economy"));
+  assert.ok(!byUrl.has("https://www.google.com/preferences"));
+});

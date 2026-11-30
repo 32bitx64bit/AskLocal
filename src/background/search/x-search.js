@@ -18,7 +18,7 @@ import {
   collectTweetsFromXObject
 } from "../x/parse.js";
 
-export async function collectSearchContextInBackground(query, source, maxResults, context = {}, settings = {}) {
+export async function collectSearchContextInBackground(query, source, maxResults, context = {}, settings = {}, options = {}) {
   const normalizedQuery = normalizeSearchQuery(query);
   const normalizedSource = normalizeSearchSource(source);
   const resultLimit = clampNumber(maxResults, 1, 12, 6);
@@ -36,7 +36,7 @@ export async function collectSearchContextInBackground(query, source, maxResults
   }
 
   if (normalizedSource === "x" || normalizedSource === "both") {
-    searches.push(await collectXSearchInBackground(normalizedQuery, resultLimit, context, settings));
+    searches.push(await collectXSearchInBackground(normalizedQuery, resultLimit, context, settings, options));
   }
 
   if (normalizedSource === "web" || normalizedSource === "both") {
@@ -51,30 +51,49 @@ export async function collectSearchContextInBackground(query, source, maxResults
     searches
   };
 }
-export async function collectXSearchInBackground(query, maxResults, context = {}, settings = {}) {
-  const url = `https://x.com/search?q=${encodeURIComponent(query)}&src=typed_query&f=live`;
+export async function collectXSearchInBackground(query, maxResults, context = {}, settings = {}, options = {}) {
+  const sort = String(options?.sort || "top").trim().toLowerCase() === "latest" ? "latest" : "top";
+  const product = sort === "latest" ? "Latest" : "Top";
+  const url = sort === "latest"
+    ? `https://x.com/search?q=${encodeURIComponent(query)}&src=typed_query&f=live`
+    : `https://x.com/search?q=${encodeURIComponent(query)}&src=typed_query`;
   const limit = clampNumber(maxResults, 1, 12, 6);
   let graphError = "";
 
   try {
     const data = await requestXGraphQL(context, "SearchTimeline", {
       rawQuery: query,
-      count: limit,
+      count: Math.max(limit * 2, 12),
       querySource: "typed_query",
-      product: "Latest"
+      product
     });
-    const posts = uniqueBy(collectTweetsFromXObject(data, { sourceRole: "x_search_result" }), (tweet) => tweet.statusId || tweet.contextId)
+    const rawTweets = collectTweetsFromXObject(data, { sourceRole: "x_search_result" });
+    const quotedAuthorByStatusId = new Map();
+    for (const tweet of rawTweets) {
+      if (tweet.sourceRole === "quoted_post" && tweet.quotedByStatusId && tweet.authorHandle) {
+        quotedAuthorByStatusId.set(tweet.quotedByStatusId, tweet.authorHandle);
+      }
+    }
+    const posts = uniqueBy(
+      rawTweets.filter((tweet) => tweet.sourceRole !== "quoted_post"),
+      (tweet) => tweet.statusId || tweet.contextId
+    )
       .slice(0, limit)
-      .map((tweet, index) => ({
-        ...tweet,
-        searchRole: "x_search_result",
-        sequenceIndex: index
-      }));
+      .map((tweet, index) => {
+        const quotedAuthorHandle = tweet.quotedAuthorHandle || quotedAuthorByStatusId.get(tweet.statusId) || "";
+        return {
+          ...tweet,
+          ...(quotedAuthorHandle ? { quotedAuthorHandle } : {}),
+          searchRole: "x_search_result",
+          sequenceIndex: index
+        };
+      });
     if (posts.length) {
       return {
         ok: true,
         source: "x_graphql_search",
         query,
+        sort,
         url,
         collectedAt: new Date().toISOString(),
         posts,
@@ -84,6 +103,20 @@ export async function collectXSearchInBackground(query, maxResults, context = {}
     graphError = "X GraphQL search returned no readable posts.";
   } catch (error) {
     graphError = error.message || "X GraphQL search failed.";
+  }
+
+  const allowedSource = normalizeSearchSource(settings?.backgroundSearchSource);
+  if (allowedSource !== "both" && allowedSource !== "web") {
+    return {
+      ok: false,
+      source: "x_search",
+      query,
+      sort,
+      url,
+      collectedAt: new Date().toISOString(),
+      posts: [],
+      error: graphError
+    };
   }
 
   const fallback = await collectWebSearchInBackground(`${query} site:x.com`, limit, settings, context?.abortSignal, context?.reportProgress);
@@ -96,6 +129,7 @@ export async function collectXSearchInBackground(query, maxResults, context = {}
     ok: posts.length > 0,
     source: posts.length ? "x_search_web_fallback" : "x_search",
     query,
+    sort,
     url,
     collectedAt: new Date().toISOString(),
     posts,

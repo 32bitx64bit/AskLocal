@@ -17,6 +17,7 @@ import {
 } from "../../lib/url.js";
 import {
   clampNumber,
+  cloneJson,
   sleep,
   throwIfAborted,
   uniqueBy
@@ -24,6 +25,11 @@ import {
 import {
   DEFAULT_SETTINGS
 } from "../settings.js";
+
+export const WEB_SEARCH_CACHE = new Map();
+const WEB_SEARCH_CACHE_TTL_MS = 2 * 60 * 1000;
+const WEB_SEARCH_CACHE_LIMIT = 24;
+const DUCKDUCKGO_FETCH_TIMEOUT_MS = 12 * 1000;
 
 export const SEARCH_ENGINE_REGISTRY = {
   brave: {
@@ -52,7 +58,7 @@ export const SEARCH_ENGINE_REGISTRY = {
     buildUrl: (query) => `https://www.google.com/search?hl=en&q=${encodeURIComponent(query)}`,
     originHosts: ["google.com", "googleapis.com", "gstatic.com"],
     settleMs: 1400,
-    hints: { container: "div.g, div[data-sokoban-container] div", title: "h3", snippet: "span.aCOpRe, [style*='line-clamp']" }
+    hints: { container: "div.MjjYud, div.tF2Cxc, div.g", title: "h3", snippet: "div.VwiC3b, [data-sncf], [style*='line-clamp']" }
   },
   bing: {
     label: "Bing",
@@ -292,11 +298,12 @@ async function waitForChallengeSearchResults(tabId, engine, url, maxResults, sig
   }
   return safeRunSerpExtractorOnTab(tabId, engine, url, maxResults);
 }
-export async function fetchEngineFallbackResults(key, query, maxResults) {
+export async function fetchEngineFallbackResults(key, query, maxResults, signal = null) {
   // Server-rendered HTML fallback, used only when the render tier (scripting)
   // is unavailable. DuckDuckGo's html endpoint is the most reliable source.
   if (key === "duckduckgo") {
-    const result = await fetchDuckDuckGoResults(query, maxResults);
+    const result = await fetchDuckDuckGoResults(query, maxResults, signal);
+    if (!result.ok && result.error) throw new Error(result.error);
     return result.ok ? result.results : [];
   }
   return [];
@@ -304,11 +311,17 @@ export async function fetchEngineFallbackResults(key, query, maxResults) {
 export async function collectWebSearchInBackground(query, maxResults, settings = {}, signal, progress) {
   const limit = clampNumber(maxResults, 1, 12, 6);
   const order = resolveSearchEngineOrder(settings);
+  const cacheKey = `${order.join(",")}|${limit}|${String(query || "").trim().toLowerCase()}`;
+  const cached = WEB_SEARCH_CACHE.get(cacheKey);
+  if (cached && Date.now() - cached.at < WEB_SEARCH_CACHE_TTL_MS) {
+    return cloneJson(cached.result);
+  }
+
   const canRender = canRenderSearchTabs();
-  let lastError = "";
-  let challengeBlocked = false;
+  const engineErrors = [];
 
   for (const key of order) {
+    throwIfAborted(signal);
     const engine = resolveSearchEngine(key, settings);
     if (!engine) continue;
     try {
@@ -317,10 +330,10 @@ export async function collectWebSearchInBackground(query, maxResults, settings =
         results = await runSerpTabSearch(engine, query, limit, signal, progress);
       }
       if (!results.length) {
-        results = await fetchEngineFallbackResults(key, query, limit);
+        results = await fetchEngineFallbackResults(key, query, limit, signal);
       }
       if (results.length) {
-        return {
+        const result = {
           ok: true,
           source: canRender ? `${key}_web_search` : `${key}_web_fetch`,
           query,
@@ -329,12 +342,31 @@ export async function collectWebSearchInBackground(query, maxResults, settings =
           results,
           error: ""
         };
+        WEB_SEARCH_CACHE.delete(cacheKey);
+        WEB_SEARCH_CACHE.set(cacheKey, { at: Date.now(), result: cloneJson(result) });
+        while (WEB_SEARCH_CACHE.size > WEB_SEARCH_CACHE_LIMIT) {
+          WEB_SEARCH_CACHE.delete(WEB_SEARCH_CACHE.keys().next().value);
+        }
+        return result;
       }
     } catch (error) {
-      lastError = error.message || `${engine.label || key} search failed.`;
-      if (isSearchChallengeError(lastError)) challengeBlocked = true;
+      if (signal?.aborted || error?.name === "AbortError") throw error;
+      const message = error?.message || `${engine.label || key} search failed.`;
+      engineErrors.push({
+        key,
+        label: engine.label || key,
+        message,
+        isChallenge: isSearchChallengeError(message)
+      });
     }
   }
+
+  const allChallenges = engineErrors.length > 0 && engineErrors.every((entry) => entry.isChallenge);
+  const errorSummary = engineErrors.length === 1
+    ? engineErrors[0].message
+    : engineErrors.length > 1
+      ? engineErrors.map((entry) => `${entry.label}: ${entry.message}`).join(" | ")
+      : "No web results were found.";
 
   return {
     ok: false,
@@ -343,18 +375,28 @@ export async function collectWebSearchInBackground(query, maxResults, settings =
     url: "",
     collectedAt: new Date().toISOString(),
     results: [],
-    challenge: challengeBlocked ? "unresolved" : undefined,
-    error: lastError || "No web results were found."
+    challenge: allChallenges ? "unresolved" : undefined,
+    error: errorSummary
   };
 }
 
 function isSearchChallengeError(message) {
-  return /bot check|captcha/i.test(String(message || ""));
+  return /bot check|captcha|anomaly modal/i.test(String(message || ""));
 }
-export async function fetchDuckDuckGoResults(query, maxResults) {
+export async function fetchDuckDuckGoResults(query, maxResults, signal = null) {
   const url = `https://duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error("DuckDuckGo search timed out.")), DUCKDUCKGO_FETCH_TIMEOUT_MS);
+  const onAbort = () => controller.abort(signal?.reason || new DOMException("Aborted", "AbortError"));
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
-    const response = await fetch(url, { headers: { Accept: "text/html" } });
+    const response = await fetch(url, {
+      headers: { Accept: "text/html" },
+      signal: controller.signal
+    });
     if (!response.ok) throw new Error(`DuckDuckGo request failed: ${response.status}`);
     const html = await response.text();
     const results = parseDuckDuckGoResults(html, maxResults);
@@ -368,27 +410,43 @@ export async function fetchDuckDuckGoResults(query, maxResults) {
       error: results.length > 0 ? "" : "No readable DuckDuckGo results were found."
     };
   } catch (error) {
+    if (signal?.aborted || error?.name === "AbortError") throw error;
     return {
       ok: false,
       source: "duckduckgo_web_search",
       query,
       url,
-      error: error.message,
+      error: error.message || "DuckDuckGo search failed.",
       results: []
     };
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener?.("abort", onAbort);
   }
 }
 export function parseDuckDuckGoResults(html, maxResults) {
+  const rawHtml = String(html || "");
+  if (/anomaly-modal|unfortunately,\s*bots\s*use\s*duckduckgo|\bbot[-_]?check\b/i.test(rawHtml)) {
+    throw new Error("DuckDuckGo search failed: blocked by a bot check (anomaly modal).");
+  }
   const results = [];
-  const linkPattern = /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  const linkPattern = /<a\b([^>]+)>([\s\S]*?)<\/a>/gi;
   let match;
-  while ((match = linkPattern.exec(html)) && results.length < maxResults) {
+  while ((match = linkPattern.exec(rawHtml)) && results.length < maxResults) {
+    const attrs = match[1];
+    const classMatch = attrs.match(/\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const classValue = classMatch?.[1] ?? classMatch?.[2] ?? "";
+    if (!/\bresult__a\b/i.test(classValue)) continue;
+    const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const rawHref = hrefMatch?.[1] ?? hrefMatch?.[2] ?? "";
+    if (!rawHref) continue;
+
     const start = match.index;
-    const nextStart = html.indexOf("result__body", start + 1);
-    const block = html.slice(start, nextStart > start ? nextStart : Math.min(html.length, start + 2500));
-    const snippetMatch = block.match(/class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/a>/i)
-      || block.match(/class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
-    const url = cleanSearchResultUrl(decodeHtml(match[1]));
+    const nextStart = rawHtml.indexOf("result__body", start + 1);
+    const block = rawHtml.slice(start, nextStart > start ? nextStart : Math.min(rawHtml.length, start + 2500));
+    const snippetMatch = block.match(/class=["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/a>/i)
+      || block.match(/class=["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+    const url = cleanSearchResultUrl(decodeHtml(rawHref));
     const title = stripHtml(match[2]);
     const snippet = snippetMatch ? cleanSearchSnippet(stripHtml(snippetMatch[1])).slice(0, 520) : "";
     if (!/^https?:\/\//i.test(url) || !title) continue;
